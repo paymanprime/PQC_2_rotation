@@ -1,6 +1,6 @@
-# One environment's deploy: verify every image's signature, run the Stage 1
-# rollout (infrastructure with the running images, then migrations, then
-# the new images), then run the smoke test against the live name.
+# One environment's deploy: verify every image's signature, run the rollout
+# (infrastructure with the running images, then migrations, then the new
+# images), then run the smoke tests against the live names.
 name: deploy-environment
 description: Verify, roll out and smoke-test one environment
 inputs:
@@ -22,11 +22,17 @@ inputs:
   sweep-image:
     description: Sweep task image by digest
     required: true
+  app-image:
+    description: GitHub App image by digest (web and worker)
+    required: true
+  scan-image:
+    description: Scan sandbox image by digest
+    required: true
   state-bucket:
     description: Terraform state bucket of this account
     required: true
   var-files:
-    description: Space-separated tfvars files, relative to deploy/terraform/stage1
+    description: Space-separated tfvars files, relative to deploy/terraform/stage2
     required: true
   domain:
     required: true
@@ -41,6 +47,13 @@ inputs:
   fixtures-acme-email:
     required: false
     default: ""
+  app-domain:
+    description: The App's host name
+    required: true
+  github-app-id:
+    required: true
+  github-client-id:
+    required: true
 runs:
   using: composite
   steps:
@@ -55,7 +68,7 @@ runs:
     - name: Every image was signed by this repository's deploy workflow
       shell: bash
       env:
-        IMAGES: ${{ inputs.image }} ${{ inputs.alerts-image }} ${{ inputs.migrate-image }} ${{ inputs.sweep-image }}
+        IMAGES: ${{ inputs.image }} ${{ inputs.alerts-image }} ${{ inputs.migrate-image }} ${{ inputs.sweep-image }} ${{ inputs.app-image }} ${{ inputs.scan-image }}
         IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/deploy.yml@${{ github.ref }}
       run: |
         for image in $IMAGES; do
@@ -69,6 +82,7 @@ runs:
         terraform_version: "1.17.3"
         terraform_wrapper: false
     - name: Roll out (infrastructure, migrations, images)
+      id: rollout
       shell: bash
       env:
         STATE_BUCKET: ${{ inputs.state-bucket }}
@@ -77,7 +91,12 @@ runs:
         ALERTS_IMAGE: ${{ inputs.alerts-image }}
         MIGRATE_IMAGE: ${{ inputs.migrate-image }}
         SWEEP_IMAGE: ${{ inputs.sweep-image }}
+        APP_IMAGE: ${{ inputs.app-image }}
+        SCAN_IMAGE: ${{ inputs.scan-image }}
         TF_VAR_domain: ${{ inputs.domain }}
+        TF_VAR_app_domain: ${{ inputs.app-domain }}
+        TF_VAR_github_app_id: ${{ inputs.github-app-id }}
+        TF_VAR_github_client_id: ${{ inputs.github-client-id }}
         TF_VAR_zone_id: ${{ inputs.zone-id }}
         TF_VAR_alert_email: ${{ inputs.alert-email }}
         TF_VAR_abuse_email: ${{ inputs.abuse-email }}
@@ -91,3 +110,9 @@ runs:
         DOMAIN: ${{ inputs.domain }}
         SMOKE_ALERTS: "1"
       run: ./scripts/smoke.sh "https://$DOMAIN"
+    - name: Smoke test, App
+      if: steps.rollout.outputs.app_ready == 'yes'
+      shell: bash
+      env:
+        APP_DOMAIN: ${{ inputs.app-domain }}
+      run: ./scripts/smoke-app.sh "https://$APP_DOMAIN"

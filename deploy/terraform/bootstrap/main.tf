@@ -182,7 +182,7 @@ resource "aws_iam_role_policy" "images" {
           "ecr:DescribeImages",
         ]
         Resource = [
-          for r in ["selfcheck", "selfcheck-alerts", "selfcheck-migrate", "selfcheck-sweep"] :
+          for r in ["selfcheck", "selfcheck-alerts", "selfcheck-migrate", "selfcheck-sweep", "autopilot-app", "autopilot-scan"] :
           "arn:aws:ecr:us-east-1:${data.aws_caller_identity.me.account_id}:repository/${r}"
         ]
       },

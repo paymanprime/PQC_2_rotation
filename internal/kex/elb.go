@@ -36,6 +36,16 @@ var pqTwin = map[string]string{
 	"ELBSecurityPolicy-TLS13-1-3-FIPS-2023-04":      "ELBSecurityPolicy-TLS13-1-3-FIPS-PQ-2025-09",
 }
 
+// ELBPairs returns the policy pairs the template moves between, current to
+// post-quantum; the lab measures each pair on the policy twin.
+func ELBPairs() map[string]string {
+	out := make(map[string]string, len(pqTwin))
+	for k, v := range pqTwin {
+		out[k] = v
+	}
+	return out
+}
+
 // ELBPolicyFinding judges one listener policy (from code or from the API).
 func ELBPolicyFinding(client, file string, line int, subject, policy string) Finding {
 	f := Finding{Surface: "tls", Client: client, File: file, Line: line, Subject: subject, Current: policy}

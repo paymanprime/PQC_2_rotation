@@ -39,13 +39,57 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: SBOM (CycloneDX)
         run: |
-          for c in selfcheck alerts migrate sweeptask autopilot; do
+          for c in selfcheck alerts migrate sweeptask autopilot app scantask; do
             go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -main cmd/$c -json -output sbom-$c.json .
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: sbom-*.json
+
+  # The lab tests that need root and real servers: nginx and sshd as
+  # baseline, candidate and rollback, the SSH matrix, and the labrun
+  # runner end to end. The go job runs them too, as the runner user, where
+  # they skip.
+  lab:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+      - name: nginx and OpenSSH from the runner's distribution
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx openssh-server openssh-client
+          sudo systemctl stop nginx ssh || true
+      - name: lab tests as root
+        run: |
+          go test -c -o lab.test ./internal/lab
+          go test -c -o labrun.test ./internal/labrun
+          sudo env PATH="$PATH" HOME="$HOME" GOCACHE="$(go env GOCACHE)" GOPATH="$(go env GOPATH)" ./lab.test -test.v -test.count=1
+          sudo env PATH="$PATH" HOME="$HOME" GOCACHE="$(go env GOCACHE)" GOPATH="$(go env GOPATH)" ./labrun.test -test.v -test.count=1
+
+  # The matrix on Debian 13, whose nginx and OpenSSH are built against
+  # OpenSSL 3.5: runs for the nginx template there cannot be made on the
+  # Ubuntu runner. The runs are kept as an artifact for a person to review
+  # and commit (deploy/lab/README.md); CI never commits them.
+  lab-matrix:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -f deploy/lab/Dockerfile -t autopilot-labrun .
+      - run: |
+          mkdir -p runs
+          docker run --rm -v "$PWD/runs:/out" autopilot-labrun -out /out -where sandbox -only go,sshd,nginx -nginx /usr/sbin/nginx
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lab-runs
+          path: runs/*.json
 
   python:
     runs-on: ubuntu-24.04
@@ -58,6 +102,8 @@ jobs:
           python-version: "3.13"
       - run: pip install -r scripts/validate/requirements.txt
       - run: python -m unittest discover -s scripts/validate -v
+      - name: The App key wrapping script, unwrapped as KMS would
+        run: python -m unittest discover -s deploy/runbooks -v
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
@@ -80,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir: [org, bootstrap, images, stage0, stage1]
+        dir: [org, bootstrap, images, stage0, stage1, stage2, lab]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,9 +147,9 @@ jobs:
           persist-credentials: false
       - name: RDS certificate bundle
         run: scripts/rds-ca.sh fetch
-      - name: Build the four images
+      - name: Build the six images
         run: |
-          for t in selfcheck alerts migrate sweep; do
+          for t in selfcheck alerts migrate sweep app scan; do
             docker build --target "$t" --build-arg REVISION=${{ github.sha }} -t "$t:ci" .
           done
       - name: The self-check starts, serves the form and refuses an internal name
@@ -121,6 +167,13 @@ jobs:
             cat "$t.log"
             grep -q 'DATABASE_URL\|APP_PASSWORD\|SWEEP_BUCKET\|connect' "$t.log"
           done
+          # The App refuses to start without its mode and configuration;
+          # the scan task without its links.
+          if docker run --rm --read-only --cap-drop ALL app:ci web > app.log 2>&1; then echo "app ran without configuration"; exit 1; fi
+          grep -q 'DATABASE_URL\|SESSION_KEY\|required' app.log
+          if docker run --rm --read-only --cap-drop ALL --network none scan:ci > scan.log 2>&1; then echo "scan ran without links"; exit 1; fi
+          grep -q 'SCAN_NOW' scan.log
+          docker run --rm --entrypoint /bin/sh scan:ci -c true 2>/dev/null && { echo "the scan image has a shell"; exit 1; } || true
           docker run --rm --entrypoint /migrate selfcheck:ci 2>/dev/null && exit 1 || true
           docker run --rm --entrypoint /bin/sh selfcheck:ci -c true 2>/dev/null && { echo "the image has a shell"; exit 1; } || true
       - if: always()

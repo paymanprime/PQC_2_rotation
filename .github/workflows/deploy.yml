@@ -1,6 +1,7 @@
 # Build once, deploy the same images by digest to staging and then, after a
 # person approves, to production (Stage 0 plan, Section 13; Stage 1 plan,
-# Section 12.2: four images, and migrations between two applies).
+# Section 12.2: migrations between two applies; Stage 2: six images, with
+# the GitHub App's web and worker services and its scan sandbox).
 #
 # Nothing runs until the AWS accounts exist and the repository variable
 # DEPLOY_ENABLED is "true"; docs/bootstrap-aws.md lists every variable this
@@ -42,6 +43,8 @@ jobs:
       alerts: ${{ steps.ref.outputs.alerts }}
       migrate: ${{ steps.ref.outputs.migrate }}
       sweep: ${{ steps.ref.outputs.sweep }}
+      app: ${{ steps.ref.outputs.app }}
+      scan: ${{ steps.ref.outputs.scan }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,6 +94,24 @@ jobs:
           provenance: false
           build-args: REVISION=${{ github.sha }}
           tags: ${{ steps.ecr.outputs.registry }}/selfcheck-sweep:${{ github.sha }}
+      - id: app
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: app
+          push: true
+          provenance: false
+          build-args: REVISION=${{ github.sha }}
+          tags: ${{ steps.ecr.outputs.registry }}/autopilot-app:${{ github.sha }}
+      - id: scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: scan
+          push: true
+          provenance: false
+          build-args: REVISION=${{ github.sha }}
+          tags: ${{ steps.ecr.outputs.registry }}/autopilot-scan:${{ github.sha }}
       - id: ref
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
@@ -100,11 +121,13 @@ jobs:
             echo "alerts=$REGISTRY/selfcheck-alerts@${{ steps.alerts.outputs.digest }}"
             echo "migrate=$REGISTRY/selfcheck-migrate@${{ steps.migrate.outputs.digest }}"
             echo "sweep=$REGISTRY/selfcheck-sweep@${{ steps.sweep.outputs.digest }}"
+            echo "app=$REGISTRY/autopilot-app@${{ steps.app.outputs.digest }}"
+            echo "scan=$REGISTRY/autopilot-scan@${{ steps.scan.outputs.digest }}"
           } >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign the images (keyless; the identity is this workflow on this ref)
         run: |
-          for image in "${{ steps.ref.outputs.selfcheck }}" "${{ steps.ref.outputs.alerts }}" "${{ steps.ref.outputs.migrate }}" "${{ steps.ref.outputs.sweep }}"; do
+          for image in "${{ steps.ref.outputs.selfcheck }}" "${{ steps.ref.outputs.alerts }}" "${{ steps.ref.outputs.migrate }}" "${{ steps.ref.outputs.sweep }}" "${{ steps.ref.outputs.app }}" "${{ steps.ref.outputs.scan }}"; do
             cosign sign --yes "$image"
           done
 
@@ -127,6 +150,8 @@ jobs:
           alerts-image: ${{ needs.image.outputs.alerts }}
           migrate-image: ${{ needs.image.outputs.migrate }}
           sweep-image: ${{ needs.image.outputs.sweep }}
+          app-image: ${{ needs.image.outputs.app }}
+          scan-image: ${{ needs.image.outputs.scan }}
           state-bucket: ${{ vars.TF_STATE_BUCKET }}
           var-files: ${{ inputs.validation_profile && 'env/staging.tfvars env/validation.tfvars' || 'env/staging.tfvars' }}
           domain: ${{ vars.DOMAIN }}
@@ -134,6 +159,9 @@ jobs:
           alert-email: ${{ vars.ALERT_EMAIL }}
           abuse-email: ${{ vars.ABUSE_EMAIL }}
           fixtures-acme-email: ${{ vars.FIXTURES_ACME_EMAIL }}
+          app-domain: ${{ vars.APP_DOMAIN }}
+          github-app-id: ${{ vars.GITHUB_APP_ID }}
+          github-client-id: ${{ vars.GITHUB_CLIENT_ID }}
 
   production:
     needs: [image, staging]
@@ -155,9 +183,14 @@ jobs:
           alerts-image: ${{ needs.image.outputs.alerts }}
           migrate-image: ${{ needs.image.outputs.migrate }}
           sweep-image: ${{ needs.image.outputs.sweep }}
+          app-image: ${{ needs.image.outputs.app }}
+          scan-image: ${{ needs.image.outputs.scan }}
           state-bucket: ${{ vars.TF_STATE_BUCKET }}
           var-files: env/prod.tfvars
           domain: ${{ vars.DOMAIN }}
           zone-id: ${{ vars.ZONE_ID }}
           alert-email: ${{ vars.ALERT_EMAIL }}
           abuse-email: ${{ vars.ABUSE_EMAIL }}
+          app-domain: ${{ vars.APP_DOMAIN }}
+          github-app-id: ${{ vars.GITHUB_APP_ID }}
+          github-client-id: ${{ vars.GITHUB_CLIENT_ID }}

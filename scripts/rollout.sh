@@ -1,24 +1,27 @@
 #!/bin/sh
-# One environment's Stage 1 deploy, in the order that keeps migrations
-# additive (expand, then contract):
+# One environment's deploy, in the order that keeps migrations additive
+# (expand, then contract):
 #   1. apply infrastructure and task definitions, with the running services
 #      kept on the images they run now (read from ECS);
 #   2. run the migration task, which applies pending migrations as the
 #      database owner and sets the application role's password, and stop
 #      the deploy if it fails;
 #   3. apply again with the new images.
-# On the first Stage 1 deploy the self-check keeps its Stage 0 image through
-# step 2 and the alerts service starts with no tasks, so nothing runs new
-# code against a database without its tables.
+# Services that do not exist yet start with no tasks in step 1, so nothing
+# runs new code against a database without its tables. From Stage 2 this
+# includes the App's web and worker services, which also stay at no tasks
+# until an operator has put the GitHub secrets and imported the App's key
+# (deploy/runbooks/app-setup.md); the deploy says so and succeeds.
 #
 # Usage, from the repository root with AWS credentials for the account:
 #   scripts/rollout.sh env/staging.tfvars [more tfvars...]
-# Environment: STATE_BUCKET, IMAGE, ALERTS_IMAGE, MIGRATE_IMAGE, SWEEP_IMAGE
-# (all by digest), and any TF_VAR_* the variables need (domain, zone_id...).
+# Environment: STATE_BUCKET, IMAGE, ALERTS_IMAGE, MIGRATE_IMAGE, SWEEP_IMAGE,
+# APP_IMAGE, SCAN_IMAGE (all by digest), and any TF_VAR_* the variables need
+# (domain, zone_id, app_domain, github_app_id, github_client_id...).
 set -eu
-: "${STATE_BUCKET:?}" "${IMAGE:?}" "${ALERTS_IMAGE:?}" "${MIGRATE_IMAGE:?}" "${SWEEP_IMAGE:?}"
+: "${STATE_BUCKET:?}" "${IMAGE:?}" "${ALERTS_IMAGE:?}" "${MIGRATE_IMAGE:?}" "${SWEEP_IMAGE:?}" "${APP_IMAGE:?}" "${SCAN_IMAGE:?}"
 [ $# -ge 1 ] || { echo "usage: $0 VARFILE..." >&2; exit 2; }
-tf() { terraform -chdir=deploy/terraform/stage1 "$@"; }
+tf() { terraform -chdir=deploy/terraform/stage2 "$@"; }
 tf init -input=false -backend-config="bucket=$STATE_BUCKET" -backend-config="key=selfcheck/terraform.tfstate"
 varfiles=""
 for f in "$@"; do varfiles="$varfiles -var-file=$f"; done
@@ -31,23 +34,31 @@ running() {
   aws ecs describe-task-definition --task-definition "$td" --query 'taskDefinition.containerDefinitions[0].image' --output text
 }
 
-apply() { # app_image alerts_image alerts_tasks
-  # shellcheck disable=SC2086 # varfiles is a list of -var-file flags
+apply() { # selfcheck_image alerts_image alerts_tasks app_image [app_tasks]
+  app_tasks=""
+  [ -z "${5:-}" ] || app_tasks="-var app_tasks=$5"
+  # shellcheck disable=SC2086 # varfiles and app_tasks are lists of flags
   tf apply -input=false -auto-approve $varfiles \
     -var "image=$1" -var "alerts_image=$2" -var "alerts_tasks=$3" \
+    -var "app_image=$4" -var "scan_image=$SCAN_IMAGE" $app_tasks \
     -var "migrate_image=$MIGRATE_IMAGE" -var "sweep_image=$SWEEP_IMAGE"
 }
 
 cluster=$(tf output -raw cluster_name 2>/dev/null || true)
-cur_app="" cur_alerts=""
+cur_app="" cur_alerts="" cur_web=""
 if [ -n "$cluster" ]; then
   cur_app=$(running "$cluster" selfcheck)
   cur_alerts=$(running "$cluster" alerts)
+  cur_web=$(running "$cluster" autopilot-web)
 fi
+# The App keeps its tasks only if it already runs; otherwise it waits for
+# step 3 and for its secrets.
+web_tasks=0
+[ -z "$cur_web" ] || web_tasks=""
 if [ -n "$cur_alerts" ]; then
-  apply "${cur_app:-$IMAGE}" "$cur_alerts" 1
+  apply "${cur_app:-$IMAGE}" "$cur_alerts" 1 "${cur_web:-$APP_IMAGE}" $web_tasks
 else
-  apply "${cur_app:-$IMAGE}" "$ALERTS_IMAGE" 0
+  apply "${cur_app:-$IMAGE}" "$ALERTS_IMAGE" 0 "${cur_web:-$APP_IMAGE}" 0
 fi
 echo "step 1 done: infrastructure applied; services on ${cur_app:-$IMAGE}"
 
@@ -64,6 +75,25 @@ if [ "$code" != 0 ]; then
 fi
 echo "step 2 done: migrations applied"
 
-apply "$IMAGE" "$ALERTS_IMAGE" 1
-aws ecs wait services-stable --cluster "$cluster" --services selfcheck alerts
-echo "step 3 done: services on the new images"
+# The App starts only once an operator has given it what Terraform cannot:
+# a value for each GitHub secret, and the App's key material in KMS.
+ready=yes
+for s in $(tf output -raw app_operator_secrets); do
+  n=$(aws secretsmanager list-secret-version-ids --secret-id "$s" --query 'length(Versions)' --output text 2>/dev/null || echo 0)
+  [ "$n" != 0 ] || { echo "not set yet: secret $s" >&2; ready=no; }
+done
+state=$(aws kms describe-key --key-id "$(tf output -raw github_app_key)" --query KeyMetadata.KeyState --output text 2>/dev/null || echo unknown)
+[ "$state" = Enabled ] || { echo "the App's key is $state, not Enabled: import its material (deploy/runbooks/app-key.md)" >&2; ready=no; }
+
+services="selfcheck alerts"
+if [ "$ready" = yes ]; then
+  apply "$IMAGE" "$ALERTS_IMAGE" 1 "$APP_IMAGE"
+  services="$services autopilot-web autopilot-worker"
+else
+  apply "$IMAGE" "$ALERTS_IMAGE" 1 "$APP_IMAGE" 0
+  echo "the App stays at no tasks until the steps in deploy/runbooks/app-setup.md are done; then deploy again" >&2
+fi
+# shellcheck disable=SC2086 # services is a list
+aws ecs wait services-stable --cluster "$cluster" --services $services
+echo "step 3 done: services on the new images ($services)"
+echo "app_ready=$ready" >> "${GITHUB_OUTPUT:-/dev/null}"

@@ -39,10 +39,13 @@ variable "github_repository" {
 }
 
 # One repository per image (Dockerfile targets). The self-check repository
-# keeps its Stage 0 name and resource address.
+# keeps its Stage 0 name and resource address; the Stage 2 App's images
+# are autopilot-app and autopilot-scan.
 locals {
-  images = toset(["alerts", "migrate", "sweep"])
-  repos  = merge({ selfcheck = aws_ecr_repository.selfcheck }, aws_ecr_repository.stage1)
+  images     = toset(["alerts", "migrate", "sweep"])
+  app_images = toset(["app", "scan"])
+  repos = merge({ selfcheck = aws_ecr_repository.selfcheck }, aws_ecr_repository.stage1,
+  { for k, r in aws_ecr_repository.stage2 : "autopilot-${k}" => r })
 }
 
 resource "aws_ecr_repository" "selfcheck" {
@@ -55,6 +58,14 @@ resource "aws_ecr_repository" "selfcheck" {
 resource "aws_ecr_repository" "stage1" {
   for_each             = local.images
   name                 = "selfcheck-${each.key}"
+  image_tag_mutability = "IMMUTABLE"
+  image_scanning_configuration { scan_on_push = true }
+  encryption_configuration { encryption_type = "AES256" }
+}
+
+resource "aws_ecr_repository" "stage2" {
+  for_each             = local.app_images
+  name                 = "autopilot-${each.key}"
   image_tag_mutability = "IMMUTABLE"
   image_scanning_configuration { scan_on_push = true }
   encryption_configuration { encryption_type = "AES256" }

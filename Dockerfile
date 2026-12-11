@@ -5,6 +5,8 @@
 #   alerts     the alerts service, the only one allowed to send e-mail
 #   migrate    the one-off migration task
 #   sweep      the scheduled deadline-day sweep
+#   app        the GitHub App: "app web" (webhooks and board), "app worker" (jobs)
+#   scan       the scan sandbox task: no credentials, no database, no route out
 # Build one with --target, for example: docker build --target alerts .
 # The RDS certificate bundle must be at build/rds-global-bundle.pem first
 # (scripts/rds-ca.sh fetch), so that database connections verify the
@@ -21,7 +23,7 @@ ARG REVISION=unknown
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -buildvcs=false \
       -ldflags="-s -w -X main.buildRevision=${REVISION}" \
-      -o /out/ ./cmd/selfcheck ./cmd/alerts ./cmd/migrate ./cmd/sweeptask
+      -o /out/ ./cmd/selfcheck ./cmd/alerts ./cmd/migrate ./cmd/sweeptask ./cmd/app ./cmd/scantask
 
 FROM gcr.io/distroless/static-debian13:nonroot AS base
 COPY build/rds-global-bundle.pem /etc/rds/global-bundle.pem
@@ -43,3 +45,16 @@ ENTRYPOINT ["/migrate"]
 FROM base AS sweep
 COPY --from=build /out/sweeptask /sweeptask
 ENTRYPOINT ["/sweeptask"]
+
+FROM base AS app
+COPY --from=build /out/app /app
+EXPOSE 8080
+ENTRYPOINT ["/app"]
+
+# The scan task holds no database bundle and no credentials: only the
+# program, which reads one archive and writes one result through the
+# presigned links in its environment.
+FROM gcr.io/distroless/static-debian13:nonroot AS scan
+COPY --from=build /out/scantask /scantask
+USER 65532:65532
+ENTRYPOINT ["/scantask"]

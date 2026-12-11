@@ -4,15 +4,22 @@
 // before committing them: a run there lets the App open pull requests for
 // its template on its server version.
 //
-//	labrun [-out dir] [-where sandbox|lab] [-only go,sshd]
+//	labrun [-out dir] [-where sandbox|lab] [-only go,sshd,nginx,elb]
+//	       [-nginx path] [-twin listeners.json -twin-name name -twin-ca ca.pem]
 //
 // The Go templates need the go command; the sshd template needs OpenSSH
-// and root. Runs are labelled with -where: "lab" is the isolated lab VPC,
-// "sandbox" any other machine.
+// and root; the nginx template needs an nginx built with OpenSSL 3.5 or
+// later (deploy/lab/nginx-openssl35.Dockerfile builds one); the
+// load-balancer template needs the policy twin, whose listeners come from
+// `terraform output -json twin_listeners` in deploy/terraform/lab. Runs
+// are labelled with -where: "lab" is the isolated lab VPC, "sandbox" any
+// other machine.
 package main
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -20,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/paymanprime/rotation_pqc/internal/lab"
 	"github.com/paymanprime/rotation_pqc/internal/labrun"
 	"github.com/paymanprime/rotation_pqc/internal/labruns"
 )
@@ -27,7 +35,11 @@ import (
 func main() {
 	out := flag.String("out", "internal/labruns/runs", "directory to write runs to")
 	where := flag.String("where", "sandbox", "sandbox or lab")
-	only := flag.String("only", "go,sshd", "templates to run: go, sshd")
+	only := flag.String("only", "go,sshd", "templates to run: go, sshd, nginx, elb")
+	nginx := flag.String("nginx", "", "nginx binary built with OpenSSL 3.5 or later")
+	twin := flag.String("twin", "", "JSON map of policy name to host:port (terraform output -json twin_listeners)")
+	twinName := flag.String("twin-name", "", "the name on the twin's certificate")
+	twinCA := flag.String("twin-ca", "", "PEM roots that verify the twin's certificate (default: the system's)")
 	flag.Parse()
 	if *where != "sandbox" && *where != "lab" {
 		fmt.Fprintln(os.Stderr, "-where must be sandbox or lab")
@@ -80,6 +92,26 @@ func main() {
 			runs = append(runs, r)
 		}
 	}
+	if want["nginx"] {
+		if *nginx == "" {
+			fmt.Fprintln(os.Stderr, "skipping the nginx template: no -nginx")
+		} else if r, err := labrun.NginxRun(ctx, o, *nginx); err != nil {
+			fmt.Fprintln(os.Stderr, "nginx template:", err)
+			failed = true
+		} else {
+			runs = append(runs, r)
+		}
+	}
+	if want["elb"] {
+		if *twin == "" || *twinName == "" {
+			fmt.Fprintln(os.Stderr, "skipping the load-balancer template: no -twin and -twin-name")
+		} else if rs, err := elbRuns(ctx, o, *twin, *twinName, *twinCA); err != nil {
+			fmt.Fprintln(os.Stderr, "load-balancer template:", err)
+			failed = true
+		} else {
+			runs = append(runs, rs...)
+		}
+	}
 	paths, err := labrun.Write(*out, runs)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -98,4 +130,31 @@ func main() {
 	if failed {
 		os.Exit(1)
 	}
+}
+
+func elbRuns(ctx context.Context, o labrun.Options, file, name, caFile string) ([]labruns.Run, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var listeners map[string]string
+	if err := json.Unmarshal(b, &listeners); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	p := &lab.PKI{Dir: o.Dir, CAFile: caFile}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+		p.Roots = x509.NewCertPool()
+		if !p.Roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("%s: no certificates", caFile)
+		}
+	} else if p.Roots, err = x509.SystemCertPool(); err != nil {
+		return nil, err
+	} else {
+		p.CAFile = "/etc/ssl/certs/ca-certificates.crt"
+	}
+	return labrun.ELBRuns(ctx, o, listeners, name, p)
 }

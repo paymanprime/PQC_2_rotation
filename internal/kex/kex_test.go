@@ -306,7 +306,7 @@ func TestGoSourceEditCompiles(t *testing.T) {
 // listener for every policy the ELB template can move from or to, so no
 // policy change reaches a customer without a measured matrix behind it.
 func TestTwinCoversTemplates(t *testing.T) {
-	b, err := os.ReadFile("../../deploy/terraform/stage2/lab.tf")
+	b, err := os.ReadFile("../../deploy/terraform/lab/main.tf")
 	if err != nil {
 		t.Skip(err)
 	}

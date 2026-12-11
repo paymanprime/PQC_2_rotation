@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -287,10 +288,7 @@ func GoRuns(ctx context.Context, o Options) ([]labruns.Run, error) {
 			return nil, err
 		}
 		run := newRun(o, c.template, server, raw+" "+runtime.GOOS+"/"+runtime.GOARCH, describe(c.base), describe(cand), started)
-		for i, b := range m["baseline"] {
-			run.Peers = append(run.Peers, labruns.Peer{Name: b.Peer, Version: versions[b.Peer], Baseline: tlsSummary(b),
-				Candidate: tlsSummary(m["candidate"][i]), Rollback: tlsSummary(m["rollback"][i])})
-		}
+		addPeers(&run, m, versions)
 		run.Properties = properties(lab.Check(m, Budget, nil))
 		run.Finished = o.now()
 		run.Seal()
@@ -381,6 +379,120 @@ func SSHDRun(ctx context.Context, o Options) (labruns.Run, error) {
 	run.Finished = o.now()
 	run.Seal()
 	return run, nil
+}
+
+// NginxRun runs the nginx template on an nginx binary: the OpenSSL it runs
+// with (from nginx -V) is the server version. The template applies only on
+// OpenSSL 3.5 or later; on an older one there is nothing to run, and the
+// run says so by failing.
+func NginxRun(ctx context.Context, o Options, nginx string) (labruns.Run, error) {
+	started := o.now()
+	out, err := exec.Command(nginx, "-V").CombinedOutput()
+	if err != nil {
+		return labruns.Run{}, fmt.Errorf("nginx -V: %v", err)
+	}
+	ssl := kex.ParseNginxV(string(out))
+	if !ssl.AtLeast(3, 5) {
+		return labruns.Run{}, fmt.Errorf("nginx runs with OpenSSL %s: the template needs 3.5 or later, so there is nothing to run", ssl)
+	}
+	dir := filepath.Join(o.Dir, "nginx")
+	repo := filepath.Join(dir, "repo")
+	os.MkdirAll(repo, 0o755)
+	baseline := "X25519:prime256v1"
+	os.WriteFile(filepath.Join(repo, "nginx.conf"), []byte("http {\n    server {\n        listen 443 ssl;\n        server_name lab.example.test;\n        ssl_ecdh_curve "+baseline+";\n    }\n}\n"), 0o644)
+	fs, _, err := kex.Nginx(repo, ssl)
+	if err != nil || len(fs) != 1 || fs[0].Status != kex.Change {
+		return labruns.Run{}, fmt.Errorf("nginx: collector did not plan a change: %+v %v", fs, err)
+	}
+	candidate := fs[0].Target
+	p, err := lab.NewPKI(dir, serverName)
+	if err != nil {
+		return labruns.Run{}, err
+	}
+	for _, c := range []string{baseline, candidate} {
+		if ok, msg := lab.NginxTest(nginx, p, c); !ok {
+			return labruns.Run{}, fmt.Errorf("nginx -t with %q: %s", c, msg)
+		}
+	}
+	roles := map[string]string{}
+	var stops []func()
+	defer func() {
+		for _, s := range stops {
+			s()
+		}
+	}()
+	for _, r := range []struct{ role, curves string }{{"baseline", baseline}, {"candidate", candidate}, {"rollback", baseline}} {
+		addr, stop, err := lab.Nginx(ctx, nginx, p, r.curves)
+		if err != nil {
+			return labruns.Run{}, fmt.Errorf("nginx %s: %w", r.role, err)
+		}
+		roles[r.role] = addr
+		stops = append(stops, stop)
+	}
+	peers, versions := tlsPeers(o, p)
+	m, err := lab.Run(ctx, roles, serverName, peers)
+	if err != nil {
+		return labruns.Run{}, err
+	}
+	server := fmt.Sprintf("openssl %d.%d", ssl.Major, ssl.Minor)
+	o.logf("kex/nginx@1 on %s: baseline %s; candidate %s", server, baseline, candidate)
+	run := newRun(o, "kex/nginx@1", server, strings.TrimSpace(lastLines(string(out), 2)), "ssl_ecdh_curve "+baseline, "ssl_ecdh_curve "+candidate, started)
+	addPeers(&run, m, versions)
+	run.Properties = properties(lab.Check(m, Budget, nil))
+	run.Finished = o.now()
+	run.Seal()
+	return run, nil
+}
+
+// ELBRuns measures each policy pair of the load-balancer template on the
+// policy twin: the listener of the current policy is the baseline and the
+// rollback, the listener of its post-quantum twin the candidate. listeners
+// maps policy names to host:port (terraform output twin_listeners);
+// serverName is the twin's certificate name, and roots verify it.
+func ELBRuns(ctx context.Context, o Options, listeners map[string]string, twinName string, p *lab.PKI) ([]labruns.Run, error) {
+	peers, versions := tlsPeers(o, p)
+	var runs []labruns.Run
+	pairs := kex.ELBPairs()
+	var from []string
+	for k := range pairs {
+		from = append(from, k)
+	}
+	slices.Sort(from)
+	for _, cur := range from {
+		pq := pairs[cur]
+		b, c := listeners[cur], listeners[pq]
+		if b == "" || c == "" {
+			return nil, fmt.Errorf("the twin has no listener for %s or %s", cur, pq)
+		}
+		started := o.now()
+		m, err := lab.Run(ctx, map[string]string{"baseline": b, "candidate": c, "rollback": b}, twinName, peers)
+		if err != nil {
+			return nil, err
+		}
+		server := "elb " + cur + " -> " + pq
+		run := newRun(o, "kex/elb-terraform@1", server, "Application Load Balancer policy twin", cur, pq, started)
+		addPeers(&run, m, versions)
+		run.Properties = properties(lab.Check(m, Budget, nil))
+		run.Finished = o.now()
+		run.Seal()
+		runs = append(runs, run)
+	}
+	return runs, nil
+}
+
+func addPeers(run *labruns.Run, m lab.Matrix, versions map[string]string) {
+	for i, b := range m["baseline"] {
+		run.Peers = append(run.Peers, labruns.Peer{Name: b.Peer, Version: versions[b.Peer], Baseline: tlsSummary(b),
+			Candidate: tlsSummary(m["candidate"][i]), Rollback: tlsSummary(m["rollback"][i])})
+	}
+}
+
+func lastLines(s string, n int) string {
+	ls := strings.Split(strings.TrimSpace(s), "\n")
+	if len(ls) > n {
+		ls = ls[len(ls)-n:]
+	}
+	return strings.Join(ls, "; ")
 }
 
 // Write stores runs as indented JSON files named by their identifiers.
