@@ -42,6 +42,17 @@ func TestALB(t *testing.T) {
 	if f[7] != "CN=amazondomains.com,O=endEntity,L=Seattle,ST=Washington,C=US" || f[10] != "Failed:ClientCertUntrusted" {
 		t.Fatalf("%q", f)
 	}
+	// One listener at a time, under one class, for a canary.
+	on := NewTally()
+	ALBListener(lines, 443, on)
+	if on.Handshakes["alb"] != 2 || on.Failures["alb"] != 1 || len(on.Handshakes) != 1 {
+		t.Fatalf("port 443: %+v", on)
+	}
+	every := NewTally()
+	ALBListener(lines, 0, every)
+	if every.Handshakes["alb"] != 3 {
+		t.Fatalf("every port: %+v", every)
+	}
 }
 
 func TestPQShare(t *testing.T) {

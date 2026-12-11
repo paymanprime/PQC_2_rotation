@@ -313,6 +313,27 @@ func ALBConnections(lines []string, t *Tally) {
 	}
 }
 
+// ALBListener counts the connections to one listener port (0: every port)
+// under the single class "alb": a canary that compares two listeners has
+// no client classes, and the pooled test decides (Section 6.2).
+func ALBListener(lines []string, port int, t *Tally) {
+	for _, l := range lines {
+		c, ok := ParseALB(l)
+		if !ok {
+			t.Skipped++
+			continue
+		}
+		if c.Protocol == "-" || port != 0 && c.Port != port {
+			continue
+		}
+		if c.Status == "Success" {
+			t.add("alb", Group(c.KeyExchange), true, "")
+		} else {
+			t.add("alb", "", false, strings.TrimPrefix(c.Status, "Failed:"))
+		}
+	}
+}
+
 // sshd at LogLevel DEBUG1 writes the negotiated method for each session.
 var reSSHDKex = regexp.MustCompile(`debug1: kex: algorithm: (\S+)`)
 

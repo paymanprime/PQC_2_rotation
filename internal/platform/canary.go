@@ -23,13 +23,45 @@ import (
 // roll back, or that there is too little traffic to tell; the customer's
 // deployment system moves traffic, never the platform.
 
-// CanaryArm is where one side of the comparison logs.
+// CanaryArm is where one side of the comparison logs: files a runner
+// reads, or a load balancer's connection logs in the customer's bucket.
 type CanaryArm struct {
-	Runner string `json:"runner"`
-	Access string `json:"access,omitempty"` // nginx access log, with $ssl_curve in its format
-	Error  string `json:"error,omitempty"`  // nginx error log, at level info for the canary's duration
-	Format string `json:"format,omitempty"` // the access log's log_format
-	SSHD   string `json:"sshd,omitempty"`   // sshd's log, for an sshd change (DEBUG1 on the canary host)
+	Runner string   `json:"runner,omitempty"`
+	Access string   `json:"access,omitempty"` // nginx access log, with $ssl_curve in its format
+	Error  string   `json:"error,omitempty"`  // nginx error log, at level info for the canary's duration
+	Format string   `json:"format,omitempty"` // the access log's log_format
+	SSHD   string   `json:"sshd,omitempty"`   // sshd's log, for an sshd change (DEBUG1 on the canary host)
+	ALB    *ALBLogs `json:"alb,omitempty"`
+}
+
+// ALBLogs names a load balancer's connection logs (Section 6.2), read by
+// the worker through one of the tenant's AWS connections: the role needs
+// s3:ListBucket and s3:GetObject on the prefix. The runner is not
+// involved. Port picks the listener that is this arm; the logs carry no
+// user agent, so there are no client classes and the pooled test decides.
+type ALBLogs struct {
+	Connection string `json:"connection"`
+	Region     string `json:"region"`
+	Bucket     string `json:"bucket"`
+	Prefix     string `json:"prefix"`
+	Port       int    `json:"port"`
+}
+
+func (a ALBLogs) source() string {
+	return fmt.Sprintf("%s|%s|%s|%s", a.Connection, a.Region, a.Bucket, a.Prefix)
+}
+
+// ALBReadPolicy is the statement the customer adds to the connection's
+// role so a canary can read connection logs.
+func ALBReadPolicy(bucket, prefix string) map[string]any {
+	return map[string]any{
+		"Version": "2012-10-17",
+		"Statement": []map[string]any{
+			{"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::" + bucket,
+				"Condition": map[string]any{"StringLike": map[string]string{"s3:prefix": prefix + "*"}}},
+			{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::" + bucket + "/" + prefix + "*"},
+		},
+	}
 }
 
 // CanaryStep is one step of the customer's rollout: which hosts have the
@@ -56,7 +88,9 @@ type canaryPlan struct {
 	rollout.Plan
 	Baseline float64 `json:"baseline,omitempty"` // the control arm's failure rate in the last two-arm step
 	Missed   int     `json:"missed,omitempty"`   // windows the runner did not answer in time
-	Silent   int     `json:"silent,omitempty"`   // of those, in a row
+	// S3After is, per connection-log source, the last object read.
+	S3After map[string]string `json:"s3_after,omitempty"`
+	Silent  int               `json:"silent,omitempty"` // of those, in a row
 }
 
 // CanaryGiveUp is how many windows in a row the runner may miss before
@@ -80,7 +114,7 @@ func (s CanarySpec) Check() error {
 		return errors.New("a rollout needs at least one step")
 	}
 	for i, st := range s.Steps {
-		if i > 0 && st.Canary.Runner == "" && st.Control == nil {
+		if i > 0 && st.Canary.Runner == "" && st.Canary.ALB == nil && st.Control == nil {
 			if st.Name == "" {
 				return fmt.Errorf("step %d has no name", i+1)
 			}
@@ -105,6 +139,15 @@ func (st CanaryStep) check(first bool) error {
 	}
 	for _, a := range []*CanaryArm{&st.Canary, st.Control} {
 		if a == nil {
+			continue
+		}
+		if a.ALB != nil {
+			if a.ALB.Connection == "" || a.ALB.Region == "" || a.ALB.Bucket == "" {
+				return fmt.Errorf("step %q: connection logs need the AWS connection, region and bucket", st.Name)
+			}
+			if a.Runner != "" || a.Access != "" || a.Error != "" || a.SSHD != "" {
+				return fmt.Errorf("step %q: an arm reads connection logs or files, not both", st.Name)
+			}
 			continue
 		}
 		if a.Runner == "" {
@@ -277,6 +320,9 @@ func (p *Platform) canaryWindow(ctx context.Context, j *store.Job) error {
 					mark = true
 				}
 			}
+			if a.ALB != nil && plan.S3After[a.ALB.source()] == "" {
+				mark = true
+			}
 		}
 		for name, a := range arms {
 			for file, kind := range a.files() {
@@ -339,6 +385,31 @@ func (p *Platform) canaryWindow(ctx context.Context, j *store.Job) error {
 			cursors[key(arm, file)] = *r.Cursor
 		}
 	}
+	// Connection logs, read here by the worker; one read per source even
+	// when both arms are listeners of one load balancer.
+	albLines := map[string][]string{}
+	for _, a := range arms {
+		if a.ALB == nil {
+			continue
+		}
+		src := a.ALB.source()
+		if _, done := albLines[src]; done {
+			continue
+		}
+		lines, after, err := p.readALB(ctx, j.Tenant, *a.ALB, plan.S3After[src], cj.Mark)
+		if errors.Is(err, errALBAccess) {
+			c.State, c.Note = "stopped", err.Error()
+			return p.saveCanary(ctx, j.Tenant, c, spec, plan, nil)
+		}
+		if err != nil {
+			return err
+		}
+		if plan.S3After == nil {
+			plan.S3After = map[string]string{}
+		}
+		plan.S3After[src] = after
+		albLines[src] = lines
+	}
 	plan.Silent = 0
 	if cj.Mark { // marked: windows start now
 		if c.State == "marking" {
@@ -353,6 +424,11 @@ func (p *Platform) canaryWindow(ctx context.Context, j *store.Job) error {
 		return p.nextWindow(ctx, j.Tenant, c.ID, cj.Step, cj.N+1, spec.Window)
 	}
 	tallies := map[string]*logtap.Tally{"canary": logtap.NewTally(), "control": logtap.NewTally()}
+	for name, a := range arms {
+		if a.ALB != nil {
+			logtap.ALBListener(albLines[a.ALB.source()], a.ALB.Port, tallies[name])
+		}
+	}
 	for k, r := range results {
 		arm, _, _ := strings.Cut(k, "/")
 		tallies[arm].Merge(r.Tally)
@@ -566,3 +642,57 @@ func (p *Platform) repoInstallation(ctx context.Context, tenant, full string) (s
 	}
 	return "", 0, false
 }
+
+var errALBAccess = errors.New("cannot read the connection logs")
+
+// readALB lists the connection-log objects after the last one read and
+// returns their lines. When marking, it reads nothing and returns where the
+// logs end. AWS delivers a file per load-balancer node every five minutes,
+// a few minutes late; a window reads whatever arrived since the last.
+func (p *Platform) readALB(ctx context.Context, tenant string, a ALBLogs, after string, mark bool) ([]string, string, error) {
+	conn, err := p.DB.AWSConnectionByID(ctx, tenant, a.Connection)
+	if err != nil || conn.Removed {
+		return nil, after, fmt.Errorf("%w: the AWS connection is gone", errALBAccess)
+	}
+	if p.AWS == nil {
+		return nil, after, errors.New("no AWS client")
+	}
+	c, err := p.AWS.For(ctx, conn.RoleARN, conn.ExternalID, "autopilot-canary-"+tenant[:min(8, len(tenant))])
+	if err != nil {
+		return nil, after, err
+	}
+	if after == "" {
+		after = a.Prefix // every key under the prefix sorts after it
+	}
+	objs, err := c.ListObjects(ctx, a.Region, a.Bucket, a.Prefix, after, ALBMaxObjects)
+	if err != nil {
+		if strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "NoSuchBucket") {
+			return nil, after, fmt.Errorf("%w: the role of the AWS connection cannot list s3://%s/%s (%v); check the bucket and add the read policy shown on the canary form", errALBAccess, a.Bucket, a.Prefix, err)
+		}
+		return nil, after, err
+	}
+	if len(objs) > 0 {
+		after = objs[len(objs)-1].Key
+	}
+	if mark {
+		return nil, after, nil
+	}
+	var lines []string
+	for _, o := range objs {
+		b, err := c.GetObject(ctx, a.Region, a.Bucket, o.Key, ALBMaxBytes)
+		if err != nil {
+			if strings.Contains(err.Error(), "403") {
+				return nil, after, fmt.Errorf("%w: the role cannot read %s", errALBAccess, o.Key)
+			}
+			return nil, after, err
+		}
+		lines = append(lines, strings.Split(strings.TrimRight(string(b), "\n"), "\n")...)
+	}
+	return lines, after, nil
+}
+
+// Bounds on one window's reading of connection logs.
+var (
+	ALBMaxObjects       = 500
+	ALBMaxBytes   int64 = 256 << 20
+)

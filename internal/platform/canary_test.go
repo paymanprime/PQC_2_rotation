@@ -287,3 +287,69 @@ func TestCanaryRunnerSilent(t *testing.T) {
 		t.Fatalf("silent runner: %s %q %s %v", c.State, c.Note, c.Plan, e.due("canary.window"))
 	}
 }
+
+func albLines(n, port int, status, group string) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "2027-04-01T10:00:%02d.000000Z 198.51.100.%d 5%04d %d TLSv1.3 TLS_AES_128_GCM_SHA256 0.004 - - - %s TID_%d %s app/web/50dc6c495c0c9188 10.20.0.17\n",
+			i%60, i%250, i, port, status, i, group)
+	}
+	return b.String()
+}
+
+// TestCanaryOnConnectionLogs: a load-balancer change, canary on a second
+// listener (8443) and control on the first (443), read from the
+// customer's connection logs through their role, not by a runner. The
+// canary listener refuses some clients; the pooled test rolls back.
+func TestCanaryOnConnectionLogs(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	CanaryPoll, CanaryPatience = time.Hour, 2*time.Hour
+	t.Cleanup(func() { CanaryPoll, CanaryPatience = 15*time.Second, 4*time.Minute })
+	ta, ch := e.openNginxChange() // any open change: the arms are what differ
+	conn, _ := e.db.AddAWSConnection(ctx, ta, "arn:aws:iam::111122223333:role/autopilot-read", "eu-west-1")
+	e.aws.Trust(conn.RoleARN, conn.ExternalID)
+	prefix := "conn/AWSLogs/111122223333/elasticloadbalancing/eu-west-1/"
+	e.aws.PutObject("acme-alb-logs", prefix+"2027/04/01/a-0900.log", []byte(albLines(50, 443, "Success", "X25519"))) // before the mark
+	spec := DefaultCanary()
+	spec.Window = 0
+	alb := func(port int) *ALBLogs {
+		return &ALBLogs{Connection: conn.ID, Region: "eu-west-1", Bucket: "acme-alb-logs", Prefix: prefix, Port: port}
+	}
+	spec.Steps = []CanaryStep{{Name: "listener 8443", Canary: CanaryArm{ALB: alb(8443)}, Control: &CanaryArm{ALB: alb(443)}}}
+	id, err := e.p.StartCanary(ctx, ta, ch.ID, spec, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 6; i++ {
+		e.advance("canary.window")
+		e.runAll()
+		e.aws.PutObject("acme-alb-logs", fmt.Sprintf("%s2027/04/01/b-%04d.log", prefix, i), []byte(albLines(100, 8443, "Success", "X25519MLKEM768")+
+			albLines(10, 8443, "Failed:HandshakeFailure", "-")+albLines(110, 443, "Success", "X25519")))
+		if c, _ := e.db.CanaryByID(ctx, ta, id); c.State != "marking" && c.State != "watching" {
+			break
+		}
+	}
+	c, _ := e.db.CanaryByID(ctx, ta, id)
+	ds, _ := e.db.CanaryDecisions(ctx, ta, id)
+	if c.State != "rolled-back" || len(ds) != 1 || !strings.Contains(string(ds[0].Totals), `"alb"`) {
+		t.Fatalf("canary on connection logs: %s %q %+v", c.State, c.Note, ds)
+	}
+	t.Logf("%s after %d windows: %s", ds[0].Action, ds[0].Windows, ds[0].Reason)
+	// No runner job was made.
+	var n int
+	e.db.SQL.QueryRow(`SELECT count(*) FROM job WHERE kind = 'runner.job'`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d runner jobs", n)
+	}
+	// A bucket the role cannot list stops a canary with a note.
+	spec.Steps[0].Canary.ALB.Bucket, spec.Steps[0].Control.ALB.Bucket = "missing", "missing"
+	id2, _ := e.p.StartCanary(ctx, ta, ch.ID, spec, "alice")
+	for i := 0; i < 3; i++ {
+		e.advance("canary.window")
+		e.runAll()
+	}
+	if c, _ := e.db.CanaryByID(ctx, ta, id2); c.State != "stopped" || !strings.Contains(c.Note, "s3://missing/") {
+		t.Fatalf("a canary without access: %s %q", c.State, c.Note)
+	}
+}

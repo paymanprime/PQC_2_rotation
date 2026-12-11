@@ -382,6 +382,13 @@ window by window, and recommends promote, roll back, or a soak when traffic is t
 <label>Control arm: runner, access log, error log</label><input type="text" name="control_runner" placeholder="runner id" style="min-width:10rem" required>
 <input type="text" name="control_access"> <input type="text" name="control_error">
 <label>For an sshd change instead: sshd's log on the canary and on the control host</label><input type="text" name="canary_sshd"> <input type="text" name="control_sshd">
+<details><summary class="small">For a load-balancer change: its connection logs instead of a runner</summary>
+<label>AWS connection, region, log bucket and prefix</label><select name="alb_connection">{{range $.Content.AWS}}<option value="{{.ID}}">{{.RoleARN}}</option>{{else}}<option value="">connect an AWS account first</option>{{end}}</select>
+<input type="text" name="alb_region" placeholder="eu-west-1" style="min-width:8rem"> <input type="text" name="alb_bucket" placeholder="log bucket" style="min-width:12rem">
+<input type="text" name="alb_prefix" placeholder="prefix/AWSLogs/111122223333/elasticloadbalancing/eu-west-1/">
+<label>Listener ports: canary and control</label><input type="text" name="alb_canary_port" placeholder="8443" style="min-width:0;width:6rem"> <input type="text" name="alb_control_port" placeholder="443" style="min-width:0;width:6rem">
+<p class="muted small">Turn on connection logs for the load balancer, and give the connection's role this policy so the worker can read
+them (no runner is involved; connections carry no user agent, so the comparison is pooled):</p><pre>{{$.Content.ALBPolicy}}</pre></details>
 <label for="cf">The access log's format (must include $ssl_curve)</label><input type="text" id="cf" name="format" value="{{$.Content.TapFormat}}" style="min-width:40rem">
 <label for="cl">Later steps, one per line</label><textarea id="cl" name="later" rows="3" cols="40" placeholder="pool web&#10;region us-east-1"></textarea>
 <p><button>Start the canary</button></p><p class="muted small">For the canary's duration, set nginx's error log to level info on both arms:
@@ -621,6 +628,9 @@ func (b *Board) finding(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.HasPrefix(c.Template, "kex/") && (c.Status == "open" || c.Status == "merged") && !active {
 			content["CanaryForm"], content["TapFormat"] = true, TapFormat
+			content["AWS"], _ = b.P.DB.AWSConnections(ctx, t)
+			pol, _ := json.MarshalIndent(ALBReadPolicy("<log bucket>", "<prefix>"), "", "  ")
+			content["ALBPolicy"] = string(pol)
 		}
 	}
 	pg := b.page(s, t, f.Rule)

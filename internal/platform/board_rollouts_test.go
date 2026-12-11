@@ -89,6 +89,24 @@ func TestBoardRollouts(t *testing.T) {
 		t.Fatalf("globex sees acme's canary: %d %s", code, page)
 	}
 
+	// A load-balancer canary reads connection logs instead of a runner.
+	conn, _ := e.db.AddAWSConnection(ctx, ta, "arn:aws:iam::111122223333:role/autopilot-read", "eu-west-1")
+	_, page = get(t, browser, base+"f/"+ch.FindingID)
+	if !strings.Contains(page, "s3:ListBucket") || !strings.Contains(page, conn.RoleARN) {
+		t.Fatalf("finding page lacks the connection-log option:\n%s", page)
+	}
+	albForm := url.Values{"csrf": {csrf}, "step": {"listener 8443"}, "alb_connection": {conn.ID}, "alb_region": {"eu-west-1"},
+		"alb_bucket": {"acme-alb-logs"}, "alb_prefix": {"conn/"}, "alb_canary_port": {"443"}, "alb_control_port": {"443"}}
+	if code, _, page := post(t, browser, base+"c/"+ch.ID+"/canary", albForm); code != 400 || !strings.Contains(page, "must differ") {
+		t.Fatalf("same ports: %d %s", code, page)
+	}
+	albForm.Set("alb_canary_port", "8443")
+	code, where, page = post(t, browser, base+"c/"+ch.ID+"/canary", albForm)
+	if code != 200 || !strings.Contains(page, "connection logs <code>s3://acme-alb-logs/conn/</code>, listener 8443") {
+		t.Fatalf("load-balancer canary: %d %s\n%s", code, where, page)
+	}
+	e.p.StopCanary(ctx, ta, where[strings.LastIndex(where, "/")+1:], "alice")
+
 	// Rotations.
 	code, page = get(t, browser, base+"rollouts")
 	if code != 200 || !strings.Contains(page, "Rotate an SSH host key") || !strings.Contains(page, "rolled-back") {

@@ -191,6 +191,18 @@ func (b *Board) startCanary(w http.ResponseWriter, r *http.Request) {
 	if a := arm(f, "canary", format); a != nil {
 		first.Canary = *a
 	}
+	if bucket := strings.TrimSpace(f.Get("alb_bucket")); bucket != "" {
+		cp, err1 := strconv.Atoi(strings.TrimSpace(f.Get("alb_canary_port")))
+		bp, err2 := strconv.Atoi(strings.TrimSpace(f.Get("alb_control_port")))
+		if err1 != nil || err2 != nil || cp == bp {
+			b.refuse(w, s, t, "Canary not started", errors.New("give the canary's and the control's listener ports, which must differ"))
+			return
+		}
+		logs := ALBLogs{Connection: f.Get("alb_connection"), Region: strings.TrimSpace(f.Get("alb_region")), Bucket: bucket, Prefix: strings.TrimSpace(f.Get("alb_prefix"))}
+		ca, ba := logs, logs
+		ca.Port, ba.Port = cp, bp
+		first.Canary, first.Control = CanaryArm{ALB: &ca}, &CanaryArm{ALB: &ba}
+	}
 	spec.Steps = append(spec.Steps, first)
 	for _, n := range strings.Split(f.Get("later"), "\n") {
 		if n = strings.TrimSpace(n); n != "" && len(spec.Steps) < 20 {
@@ -504,8 +516,8 @@ windows of {{.Spec.Window}}, at most {{.Spec.Config.MaxWindows}} windows a step<
 
 <h2>Steps</h2><table><tr><th>#</th><th>Step</th><th>Canary arm</th><th>Control arm</th><th>Windows</th></tr>
 {{range $i, $s := .Spec.Steps}}<tr><td>{{$i}}</td><td>{{$s.Name}}{{if eq $i $.Content.Plan.At}} <span class="b plain">current</span>{{end}}</td>
-<td class="small">{{with $s.Canary.Runner}}<code>{{.}}</code>: {{end}}{{with $s.Canary.Access}}<code>{{.}}</code> {{end}}{{with $s.Canary.Error}}<code>{{.}}</code> {{end}}{{with $s.Canary.SSHD}}<code>{{.}}</code>{{end}}</td>
-<td class="small">{{with $s.Control}}<code>{{.Runner}}</code>: {{with .Access}}<code>{{.}}</code> {{end}}{{with .Error}}<code>{{.}}</code> {{end}}{{with .SSHD}}<code>{{.}}</code>{{end}}{{else}}<span class="muted">none: soak</span>{{end}}</td>
+<td class="small">{{template "arm" $s.Canary}}</td>
+<td class="small">{{with $s.Control}}{{template "arm" .}}{{else}}<span class="muted">none: soak</span>{{end}}</td>
 <td>{{index $.Content.Windows $i}}</td></tr>{{end}}</table>
 
 <h2>Decisions</h2>
@@ -530,7 +542,8 @@ hosts still do not have the change; without one, a soak against the control's fa
 <input type="text" name="control_access"> <input type="text" name="control_error">
 <p><button>The step is deployed</button></p></form></div>{{end}}
 {{if .Active}}<form method="post" action="/t/{{$.Tenant}}/canary/{{.C.ID}}/stop"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Stop watching</button></form>{{end}}
-{{with .Plan.Log}}<h2>History</h2><ul class="small">{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}{{end}}`)
+{{with .Plan.Log}}<h2>History</h2><ul class="small">{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}{{end}}{{end}}
+{{define "arm"}}{{with .ALB}}connection logs <code>s3://{{.Bucket}}/{{.Prefix}}</code>, listener {{.Port}}{{else}}{{with .Runner}}<code>{{.}}</code>: {{end}}{{with .Access}}<code>{{.}}</code> {{end}}{{with .Error}}<code>{{.}}</code> {{end}}{{with .SSHD}}<code>{{.}}</code>{{end}}{{end}}`)
 
 var rotationPage = pageTemplate(`{{with .Content}}<p><a href="/t/{{$.Tenant}}/rollouts">← Rollouts</a></p>
 <h1>{{.R.Subject}}</h1>

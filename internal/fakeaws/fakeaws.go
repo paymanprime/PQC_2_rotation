@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -24,7 +25,7 @@ import (
 // identifier on AssumeRole, the session token afterwards, and ACM's
 // default filters (RSA_2048 only; N2 hierarchies only when asked).
 func New() *Server {
-	s := &Server{Roles: map[string]string{}, Objects: map[string][]byte{}, Keys: map[string]*rsa.PrivateKey{}, ECKeys: map[string]*ecdsa.PrivateKey{}, MLDSAKeys: map[string]*mldsa.PrivateKey{}, tasks: map[string]*fakeTask{}, token: map[string]string{}}
+	s := &Server{Roles: map[string]string{}, Objects: map[string][]byte{}, Keys: map[string]*rsa.PrivateKey{}, ECKeys: map[string]*ecdsa.PrivateKey{}, MLDSAKeys: map[string]*mldsa.PrivateKey{}, Buckets: map[string]map[string][]byte{}, tasks: map[string]*fakeTask{}, token: map[string]string{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
@@ -49,6 +50,10 @@ type Server struct {
 	ECKeys map[string]*ecdsa.PrivateKey
 	// MLDSAKeys are ML_DSA_65 signing keys (the runner CA from Stage 3).
 	MLDSAKeys map[string]*mldsa.PrivateKey
+	// Buckets are customers' buckets (load-balancer connection logs),
+	// served path-style to the assumed role: /<bucket>/<key>, and
+	// /<bucket>?list-type=2 for listings.
+	Buckets map[string]map[string][]byte
 	tasks     map[string]*fakeTask
 	token     map[string]string
 }
@@ -91,6 +96,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.Write(b)
+		case scope("s3", "eu-west-1") || scope("s3", "us-east-1"):
+			s.bucket(w, r, assumed)
 		case r.Header.Get("X-Amz-Target") == "TrentService.GetPublicKey":
 			var in struct {
 				KeyID string `json:"KeyId"`
@@ -321,3 +328,65 @@ func (s *Server) ecs(w http.ResponseWriter, op string, body []byte) {
 
 // TaskCount is the number of tasks started.
 func (s *Server) TaskCount() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.tasks) }
+
+// PutObject adds an object to a customer's bucket, as AWS's log delivery would.
+func (s *Server) PutObject(bucket, key string, b []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Buckets[bucket] == nil {
+		s.Buckets[bucket] = map[string][]byte{}
+	}
+	s.Buckets[bucket][key] = b
+}
+
+func (s *Server) bucket(w http.ResponseWriter, r *http.Request, assumed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	b, ok := s.Buckets[name]
+	if !assumed || r.Header.Get("X-Amz-Content-Sha256") == "" {
+		http.Error(w, "<Error><Code>AccessDenied</Code></Error>", 403)
+		return
+	}
+	if !ok {
+		http.Error(w, "<Error><Code>NoSuchBucket</Code></Error>", 404)
+		return
+	}
+	s.Calls = append(s.Calls, "s3:"+r.Method+" "+name+"/"+key+"?"+r.URL.RawQuery)
+	if key != "" {
+		v, ok := b[key]
+		if !ok {
+			http.Error(w, "<Error><Code>NoSuchKey</Code></Error>", 404)
+			return
+		}
+		w.Write(v)
+		return
+	}
+	q := r.URL.Query()
+	var keys []string
+	for k := range b {
+		if strings.HasPrefix(k, q.Get("prefix")) && k > q.Get("start-after") && k > q.Get("continuation-token") {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	max, _ := strconv.Atoi(q.Get("max-keys"))
+	if max <= 0 || max > 1000 {
+		max = 1000
+	}
+	truncated := len(keys) > max
+	if truncated {
+		keys = keys[:max]
+	}
+	var out strings.Builder
+	out.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+	for _, k := range keys {
+		fmt.Fprintf(&out, "<Contents><Key>%s</Key><Size>%d</Size></Contents>", k, len(b[k]))
+	}
+	fmt.Fprintf(&out, "<IsTruncated>%v</IsTruncated>", truncated)
+	if truncated {
+		fmt.Fprintf(&out, "<NextContinuationToken>%s</NextContinuationToken>", keys[len(keys)-1])
+	}
+	out.WriteString("</ListBucketResult>")
+	w.Write([]byte(out.String()))
+}
