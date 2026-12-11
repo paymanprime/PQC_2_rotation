@@ -129,3 +129,17 @@ func TestNormalizeHost(t *testing.T) {
 		}
 	}
 }
+
+func TestExcept(t *testing.T) {
+	own := netip.MustParsePrefix("2600:1f18:abc:de00::/56")
+	c := Except(Check, own, netip.Prefix{})
+	if err := c(netip.MustParseAddr("2600:1f18:abc:de0a::5")); err == nil {
+		t.Fatal("own network allowed")
+	}
+	if err := c(netip.MustParseAddr("2606:4700::1")); err != nil {
+		t.Fatalf("public address refused: %v", err)
+	}
+	if err := c(netip.MustParseAddr("10.0.0.1")); err == nil {
+		t.Fatal("base check not applied")
+	}
+}

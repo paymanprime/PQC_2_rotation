@@ -1,7 +1,8 @@
-# One environment's deploy: verify the image's signature, apply Terraform
-# with that image's digest, then run the smoke test against the live name.
+# One environment's deploy: verify every image's signature, run the Stage 1
+# rollout (infrastructure with the running images, then migrations, then
+# the new images), then run the smoke test against the live name.
 name: deploy-environment
-description: Verify, apply and smoke-test one environment
+description: Verify, roll out and smoke-test one environment
 inputs:
   role:
     description: ARN of the environment's deploy role
@@ -10,13 +11,22 @@ inputs:
     description: Account that holds the image registry
     required: true
   image:
-    description: Image by digest
+    description: Self-check image by digest
+    required: true
+  alerts-image:
+    description: Alerts service image by digest
+    required: true
+  migrate-image:
+    description: Migration task image by digest
+    required: true
+  sweep-image:
+    description: Sweep task image by digest
     required: true
   state-bucket:
     description: Terraform state bucket of this account
     required: true
   var-files:
-    description: Space-separated tfvars files, relative to deploy/terraform/stage0
+    description: Space-separated tfvars files, relative to deploy/terraform/stage1
     required: true
   domain:
     required: true
@@ -42,41 +52,42 @@ runs:
       with:
         registries: ${{ inputs.registry-account }}
     - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-    - name: The image was signed by this repository's deploy workflow
+    - name: Every image was signed by this repository's deploy workflow
       shell: bash
       env:
-        IMAGE: ${{ inputs.image }}
+        IMAGES: ${{ inputs.image }} ${{ inputs.alerts-image }} ${{ inputs.migrate-image }} ${{ inputs.sweep-image }}
         IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/deploy.yml@${{ github.ref }}
       run: |
-        cosign verify "$IMAGE" \
-          --certificate-identity "$IDENTITY" \
-          --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
-        echo "signature ok: $IMAGE"
+        for image in $IMAGES; do
+          cosign verify "$image" \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "signature ok: $image"
+        done
     - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
       with:
         terraform_version: "1.17.3"
         terraform_wrapper: false
-    - name: terraform apply
+    - name: Roll out (infrastructure, migrations, images)
       shell: bash
-      working-directory: deploy/terraform/stage0
       env:
-        IMAGE: ${{ inputs.image }}
         STATE_BUCKET: ${{ inputs.state-bucket }}
         VAR_FILES: ${{ inputs.var-files }}
+        IMAGE: ${{ inputs.image }}
+        ALERTS_IMAGE: ${{ inputs.alerts-image }}
+        MIGRATE_IMAGE: ${{ inputs.migrate-image }}
+        SWEEP_IMAGE: ${{ inputs.sweep-image }}
         TF_VAR_domain: ${{ inputs.domain }}
         TF_VAR_zone_id: ${{ inputs.zone-id }}
         TF_VAR_alert_email: ${{ inputs.alert-email }}
         TF_VAR_abuse_email: ${{ inputs.abuse-email }}
         TF_VAR_fixtures_acme_email: ${{ inputs.fixtures-acme-email }}
       run: |
-        terraform init -backend-config="bucket=$STATE_BUCKET" -backend-config="key=stage0/terraform.tfstate"
-        args=()
-        for f in $VAR_FILES; do args+=("-var-file=$f"); done
-        terraform apply -auto-approve "${args[@]}" -var "image=$IMAGE"
+        # shellcheck disable=SC2086 # VAR_FILES is a list
+        ./scripts/rollout.sh $VAR_FILES
     - name: Smoke test
       shell: bash
       env:
         DOMAIN: ${{ inputs.domain }}
-      run: |
-        aws ecs wait services-stable --cluster "$(terraform -chdir=deploy/terraform/stage0 output -raw cluster_name)" --services selfcheck
-        ./scripts/smoke.sh "https://$DOMAIN"
+        SMOKE_ALERTS: "1"
+      run: ./scripts/smoke.sh "https://$DOMAIN"

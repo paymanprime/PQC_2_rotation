@@ -1,5 +1,6 @@
-# Build once, deploy the same image by digest to staging and then, after a
-# person approves, to production (Stage 0 plan, Section 13).
+# Build once, deploy the same images by digest to staging and then, after a
+# person approves, to production (Stage 0 plan, Section 13; Stage 1 plan,
+# Section 12.2: four images, and migrations between two applies).
 #
 # Nothing runs until the AWS accounts exist and the repository variable
 # DEPLOY_ENABLED is "true"; docs/bootstrap-aws.md lists every variable this
@@ -37,11 +38,16 @@ jobs:
       contents: read
       id-token: write # OIDC: short-lived AWS credentials, and keyless signing
     outputs:
-      image: ${{ steps.ref.outputs.image }}
+      image: ${{ steps.ref.outputs.selfcheck }}
+      alerts: ${{ steps.ref.outputs.alerts }}
+      migrate: ${{ steps.ref.outputs.migrate }}
+      sweep: ${{ steps.ref.outputs.sweep }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: RDS certificate bundle for the images
+        run: scripts/rds-ca.sh fetch
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_IMAGES_ROLE_ARN }}
@@ -49,19 +55,58 @@ jobs:
       - id: ecr
         uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - id: build
+      - id: selfcheck
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          target: selfcheck
           push: true
           provenance: false
           build-args: REVISION=${{ github.sha }}
           tags: ${{ steps.ecr.outputs.registry }}/selfcheck:${{ github.sha }}
+      - id: alerts
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: alerts
+          push: true
+          provenance: false
+          build-args: REVISION=${{ github.sha }}
+          tags: ${{ steps.ecr.outputs.registry }}/selfcheck-alerts:${{ github.sha }}
+      - id: migrate
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: migrate
+          push: true
+          provenance: false
+          build-args: REVISION=${{ github.sha }}
+          tags: ${{ steps.ecr.outputs.registry }}/selfcheck-migrate:${{ github.sha }}
+      - id: sweep
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: sweep
+          push: true
+          provenance: false
+          build-args: REVISION=${{ github.sha }}
+          tags: ${{ steps.ecr.outputs.registry }}/selfcheck-sweep:${{ github.sha }}
       - id: ref
-        run: echo "image=${{ steps.ecr.outputs.registry }}/selfcheck@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          {
+            echo "selfcheck=$REGISTRY/selfcheck@${{ steps.selfcheck.outputs.digest }}"
+            echo "alerts=$REGISTRY/selfcheck-alerts@${{ steps.alerts.outputs.digest }}"
+            echo "migrate=$REGISTRY/selfcheck-migrate@${{ steps.migrate.outputs.digest }}"
+            echo "sweep=$REGISTRY/selfcheck-sweep@${{ steps.sweep.outputs.digest }}"
+          } >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Sign the image (keyless; the identity is this workflow on main)
-        run: cosign sign --yes "${{ steps.ref.outputs.image }}"
+      - name: Sign the images (keyless; the identity is this workflow on this ref)
+        run: |
+          for image in "${{ steps.ref.outputs.selfcheck }}" "${{ steps.ref.outputs.alerts }}" "${{ steps.ref.outputs.migrate }}" "${{ steps.ref.outputs.sweep }}"; do
+            cosign sign --yes "$image"
+          done
 
   staging:
     needs: image
@@ -79,6 +124,9 @@ jobs:
           role: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           registry-account: ${{ vars.ECR_ACCOUNT_ID }}
           image: ${{ needs.image.outputs.image }}
+          alerts-image: ${{ needs.image.outputs.alerts }}
+          migrate-image: ${{ needs.image.outputs.migrate }}
+          sweep-image: ${{ needs.image.outputs.sweep }}
           state-bucket: ${{ vars.TF_STATE_BUCKET }}
           var-files: ${{ inputs.validation_profile && 'env/staging.tfvars env/validation.tfvars' || 'env/staging.tfvars' }}
           domain: ${{ vars.DOMAIN }}
@@ -104,6 +152,9 @@ jobs:
           role: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           registry-account: ${{ vars.ECR_ACCOUNT_ID }}
           image: ${{ needs.image.outputs.image }}
+          alerts-image: ${{ needs.image.outputs.alerts }}
+          migrate-image: ${{ needs.image.outputs.migrate }}
+          sweep-image: ${{ needs.image.outputs.sweep }}
           state-bucket: ${{ vars.TF_STATE_BUCKET }}
           var-files: env/prod.tfvars
           domain: ${{ vars.DOMAIN }}

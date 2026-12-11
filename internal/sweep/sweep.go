@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -167,10 +168,12 @@ func WriteCSV(w io.Writer, rows []Row) error {
 // NewChecker is the checker the sweep uses: the public self-check's, with a
 // per-address budget ten times higher (600 handshakes a minute, bursts of
 // 120), because these are the customers' own endpoints and they asked for
-// the sweep.
-func NewChecker(store *chain.Store, deadline time.Time, ipv6 bool) *check.Checker {
-	return &check.Checker{Resolver: net.DefaultResolver, AddrCheck: guard.Check, Port: 443, Store: store,
-		Dialer: guard.Policy{Port: 443, Check: guard.Check}.Dialer(3 * time.Second), Offers: probe.DefaultOffers,
+// the sweep. own is the network the probes leave from, refused as a target
+// (the zero prefix when there is none to refuse).
+func NewChecker(store *chain.Store, deadline time.Time, ipv6 bool, own netip.Prefix) *check.Checker {
+	addrCheck := guard.Except(guard.Check, own)
+	return &check.Checker{Resolver: net.DefaultResolver, AddrCheck: addrCheck, Port: 443, Store: store,
+		Dialer: guard.Policy{Port: 443, Check: addrCheck}.Dialer(3 * time.Second), Offers: probe.DefaultOffers,
 		PerFamily: 2, Parallel: 6, DNSTimeout: 2 * time.Second, HandshakeTimeout: 4 * time.Second,
 		Now: time.Now, Deadline: deadline, IPv6: ipv6,
 		PerTarget: limit.New(600, 120, 100000)}

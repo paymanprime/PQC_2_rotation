@@ -1,6 +1,8 @@
-# The image registry, in the production account. CI pushes each image once;
-# staging and production both run it by digest. Apply once from a person's
-# break-glass session, after bootstrap:
+# The image registry and the release-signing key, in the production
+# account. CI pushes each image once; staging and production both run it by
+# digest. Releases of the command-line tool are signed with an ML-DSA-65 key
+# that never leaves KMS. Apply from a person's break-glass session, after
+# bootstrap:
 #
 #   terraform init -backend-config="bucket=<production state bucket>" -backend-config="key=images/terraform.tfstate"
 #   terraform apply -var staging_account_id=<id>
@@ -8,7 +10,7 @@
 terraform {
   required_version = ">= 1.11"
   required_providers {
-    aws = { source = "hashicorp/aws", version = "~> 6.0" }
+    aws = { source = "hashicorp/aws", version = "~> 6.73" } # ML-DSA keys need 6.2 or later
   }
   backend "s3" {
     region       = "us-east-1"
@@ -19,7 +21,7 @@ terraform {
 
 provider "aws" {
   region = "us-east-1"
-  default_tags { tags = { service = "selfcheck", stage = "0" } }
+  default_tags { tags = { service = "selfcheck", stage = "1" } }
 }
 
 variable "staging_account_id" {
@@ -31,6 +33,18 @@ variable "staging_account_id" {
   }
 }
 
+variable "github_repository" {
+  type    = string
+  default = "paymanprime/rotation_pqc"
+}
+
+# One repository per image (Dockerfile targets). The self-check repository
+# keeps its Stage 0 name and resource address.
+locals {
+  images = toset(["alerts", "migrate", "sweep"])
+  repos  = merge({ selfcheck = aws_ecr_repository.selfcheck }, aws_ecr_repository.stage1)
+}
+
 resource "aws_ecr_repository" "selfcheck" {
   name                 = "selfcheck"
   image_tag_mutability = "IMMUTABLE" # a tag, once pushed, always names the same image
@@ -38,8 +52,17 @@ resource "aws_ecr_repository" "selfcheck" {
   encryption_configuration { encryption_type = "AES256" }
 }
 
-resource "aws_ecr_lifecycle_policy" "selfcheck" {
-  repository = aws_ecr_repository.selfcheck.name
+resource "aws_ecr_repository" "stage1" {
+  for_each             = local.images
+  name                 = "selfcheck-${each.key}"
+  image_tag_mutability = "IMMUTABLE"
+  image_scanning_configuration { scan_on_push = true }
+  encryption_configuration { encryption_type = "AES256" }
+}
+
+resource "aws_ecr_lifecycle_policy" "all" {
+  for_each   = local.repos
+  repository = each.value.name
   policy = jsonencode({
     rules = [{
       rulePriority = 1
@@ -50,8 +73,9 @@ resource "aws_ecr_lifecycle_policy" "selfcheck" {
   })
 }
 
-resource "aws_ecr_repository_policy" "selfcheck" {
-  repository = aws_ecr_repository.selfcheck.name
+resource "aws_ecr_repository_policy" "all" {
+  for_each   = local.repos
+  repository = each.value.name
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -63,4 +87,77 @@ resource "aws_ecr_repository_policy" "selfcheck" {
   })
 }
 
-output "repository_url" { value = aws_ecr_repository.selfcheck.repository_url }
+moved {
+  from = aws_ecr_lifecycle_policy.selfcheck
+  to   = aws_ecr_lifecycle_policy.all["selfcheck"]
+}
+
+moved {
+  from = aws_ecr_repository_policy.selfcheck
+  to   = aws_ecr_repository_policy.all["selfcheck"]
+}
+
+# --- Release signing --------------------------------------------------------------
+
+# The ML-DSA-65 key that signs SHA256SUMS of each release of the command-
+# line tool (scripts/release/build.sh). Its public key is published in the
+# repository (keys/) and on the site, and checked by the release workflow
+# before anything is published.
+resource "aws_kms_key" "release" {
+  description              = "autopilot release signing (ML-DSA-65)"
+  customer_master_key_spec = "ML_DSA_65"
+  key_usage                = "SIGN_VERIFY"
+  deletion_window_in_days  = 30
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_kms_alias" "release" {
+  name          = "alias/autopilot-release-mldsa65"
+  target_key_id = aws_kms_key.release.key_id
+}
+
+data "aws_iam_openid_connect_provider" "github" {
+  url = "https://token.actions.githubusercontent.com"
+}
+
+# Only the release workflow, in the "release" GitHub environment (a person
+# approves each run, and only version tags may deploy to it), can sign.
+resource "aws_iam_role" "release" {
+  name                 = "release-signer"
+  max_session_duration = 3600
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Federated = data.aws_iam_openid_connect_provider.github.arn }
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:environment:release"
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "release" {
+  name = "sign-releases"
+  role = aws_iam_role.release.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect    = "Allow"
+        Action    = "kms:Sign"
+        Resource  = aws_kms_key.release.arn
+        Condition = { StringEquals = { "kms:SigningAlgorithm" = "ML_DSA_SHAKE_256" } }
+      },
+      { Effect = "Allow", Action = ["kms:GetPublicKey", "kms:DescribeKey"], Resource = aws_kms_key.release.arn },
+    ]
+  })
+}
+
+output "repository_urls" { value = { for k, r in local.repos : k => r.repository_url } }
+output "release_role_arn" { value = aws_iam_role.release.arn }
+output "release_key_arn" { value = aws_kms_key.release.arn }

@@ -145,7 +145,8 @@ resource "aws_iam_role_policy_attachment" "deploy" {
   policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess"
 }
 
-# The image role can push to the selfcheck repository and nothing else.
+# The image role can push to the service's image repositories and nothing
+# else.
 resource "aws_iam_role" "images" {
   count = var.image_role ? 1 : 0
   name  = "ci-images"
@@ -167,7 +168,7 @@ resource "aws_iam_role" "images" {
 
 resource "aws_iam_role_policy" "images" {
   count = var.image_role ? 1 : 0
-  name  = "push-selfcheck"
+  name  = "push-images"
   role  = aws_iam_role.images[0].id
   policy = jsonencode({
     Version = "2012-10-17"
@@ -180,7 +181,10 @@ resource "aws_iam_role_policy" "images" {
           "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage",
           "ecr:DescribeImages",
         ]
-        Resource = "arn:aws:ecr:us-east-1:${data.aws_caller_identity.me.account_id}:repository/selfcheck"
+        Resource = [
+          for r in ["selfcheck", "selfcheck-alerts", "selfcheck-migrate", "selfcheck-sweep"] :
+          "arn:aws:ecr:us-east-1:${data.aws_caller_identity.me.account_id}:repository/${r}"
+        ]
       },
     ]
   })

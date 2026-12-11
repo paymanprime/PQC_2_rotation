@@ -4,7 +4,7 @@ terraform {
     aws = { source = "hashicorp/aws", version = "~> 6.0" }
   }
   # Partial configuration: the deploy workflow passes the bucket and key,
-  #   terraform init -backend-config="bucket=<state bucket>" -backend-config="key=stage0/terraform.tfstate"
+  #   terraform init -backend-config="bucket=<state bucket>" -backend-config="key=selfcheck/terraform.tfstate"
   # State is locked with S3's native lock file (Terraform 1.11+); there is no
   # DynamoDB table.
   backend "s3" {

@@ -6,6 +6,9 @@
 #
 #   scripts/smoke.sh https://check.example.com
 #
+# With SMOKE_ALERTS=1 (Stage 1), it also checks that alert sign-up is live
+# and refuses a cross-site request, without sending any e-mail.
+#
 # A fresh deploy can take a few minutes to answer on its name (DNS, the
 # certificate, the load balancer), so the first request is retried.
 set -eu
@@ -41,4 +44,9 @@ while :; do
 	[ "$i" -lt 6 ] || fail "own name did not pass with post-quantum key exchange: $(echo "$body" | head -c 400)"
 	sleep 15
 done
+if [ "${SMOKE_ALERTS:-0}" = 1 ]; then
+	post() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST -H "Origin: $1" --data 'email=smoke%40example.com&host=example.com' "$base/watch"; }
+	[ "$(post https://attacker.example)" = 403 ] || fail "a cross-site sign-up was not refused (is the database configured?)"
+	[ "$(code "$base/confirm?t=AAAA")" = 400 ] || fail "a bad confirmation link was not refused"
+fi
 echo "smoke ok: $base"

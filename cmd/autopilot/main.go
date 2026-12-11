@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -538,7 +539,7 @@ func cmdSweep(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	checker := sweep.NewChecker(store, catalogue.Chrome, os.Getenv("PROBE_IPV6") == "1" || os.Getenv("PROBE_IPV6") == "true")
+	checker := sweep.NewChecker(store, catalogue.Chrome, os.Getenv("PROBE_IPV6") == "1" || os.Getenv("PROBE_IPV6") == "true", netip.Prefix{})
 	rows, sum := sweep.Run(context.Background(), checker, ts, parallel, previous)
 	b, _ := json.MarshalIndent(rows, "", "  ")
 	if err := os.WriteFile(out, b, 0o644); err != nil {

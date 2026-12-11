@@ -151,7 +151,7 @@ func (s *Service) Run(ctx context.Context, cycleEvery, drainEvery time.Duration)
 		case <-drain.C:
 			r, err := s.Drain(ctx)
 			if r.Sent+r.Retried+len(r.Dropped) > 0 || err != nil {
-				s.Log.Info("outbox", "sent", r.Sent, "retried", r.Retried, "dropped", r.Dropped, "errors", r.Errors, "err", errText(err))
+				s.Log.Info("outbox", "sent", r.Sent, "retried", r.Retried, "dropped", len(r.Dropped), "dropped_ids", r.Dropped, "errors", r.Errors, "err", errText(err))
 			}
 		case <-cycle.C:
 			r, err := s.Cycle(ctx, time.Now())

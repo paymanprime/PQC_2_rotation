@@ -56,6 +56,20 @@ func Check(a netip.Addr) error {
 }
 
 // Policy is what the dialer enforces on every connection attempt.
+// Except returns a check that refuses the given prefixes as well as
+// everything check refuses: the service's own network, whose IPv6
+// addresses are global unicast and would otherwise pass.
+func Except(check func(netip.Addr) error, own ...netip.Prefix) func(netip.Addr) error {
+	return func(a netip.Addr) error {
+		for _, p := range own {
+			if p.IsValid() && p.Contains(a.Unmap()) {
+				return fmt.Errorf("blocked: %s is in this service's own network", a)
+			}
+		}
+		return check(a)
+	}
+}
+
 type Policy struct {
 	Port  uint16                 // the only port allowed (443 in production)
 	Check func(netip.Addr) error // address check (Check in production)

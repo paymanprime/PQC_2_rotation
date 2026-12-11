@@ -1,0 +1,65 @@
+# Releases of the command-line tool design partners run on their own
+# machines (Stage 1 plan, Section 9.4). On a version tag, after a person
+# approves the "release" environment: test, build for five platforms, sign
+# SHA256SUMS with the ML-DSA-65 key in KMS and with Sigstore, check both
+# signatures and every checksum as a user would, and only then publish.
+#
+# Nothing runs until the repository variable RELEASE_ENABLED is "true" and
+# AWS_RELEASE_ROLE_ARN names the role deploy/terraform/images creates.
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: vars.RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: release # a person approves every release; only v* tags may use it
+    permissions:
+      contents: write # create the release
+      id-token: write # Sigstore keyless signing, and the role that may use the KMS key
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install -r scripts/validate/requirements.txt
+      - name: Test
+        run: |
+          go vet ./...
+          go test -count=1 ./cmd/autopilot ./internal/...
+          scripts/release/test_release.sh
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Build and sign
+        run: scripts/release/build.sh "$GITHUB_REF_NAME"
+      - name: Check the release as a user would, before publishing
+        run: |
+          aws kms get-public-key --key-id alias/autopilot-release-mldsa65 --query PublicKey --output text | base64 -d > "$RUNNER_TEMP/kms.der"
+          # The key that signed must be the one published in the repository.
+          cmp keys/release-mldsa65.der "$RUNNER_TEMP/kms.der"
+          python3 -I scripts/release/verify_release.py keys/release-mldsa65.der dist/SHA256SUMS dist/SHA256SUMS.mldsa65 dist/autopilot-*
+          cosign verify-blob --bundle dist/SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com dist/SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="## $GITHUB_REF_NAME" '$0 ~ "^## " { p = (index($0, v) == 1) } p' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no section for $GITHUB_REF_NAME"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

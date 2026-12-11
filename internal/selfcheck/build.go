@@ -30,9 +30,12 @@ func New(cfg Config, log *slog.Logger) (*Server, *chain.Store, error) {
 		}
 		store.AddKnown(certs, time.Now())
 	}
-	policy := guard.Policy{Port: 443, Check: guard.Check}
+	// The service's own IPv6 network is public address space, so the guard
+	// is told about it.
+	addrCheck := guard.Except(guard.Check, cfg.EgressV6)
+	policy := guard.Policy{Port: 443, Check: addrCheck}
 	checker := &check.Checker{
-		Resolver: net.DefaultResolver, AddrCheck: guard.Check, Port: 443, Store: store,
+		Resolver: net.DefaultResolver, AddrCheck: addrCheck, Port: 443, Store: store,
 		Dialer: policy.Dialer(3 * time.Second), Offers: probe.DefaultOffers,
 		PerFamily: 2, Parallel: 6, DNSTimeout: 2 * time.Second, HandshakeTimeout: 4 * time.Second,
 		Now: time.Now, Deadline: cfg.Deadline, IPv6: cfg.IPv6,

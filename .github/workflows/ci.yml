@@ -23,19 +23,29 @@ jobs:
         with:
           go-version: "1.27.x" # the newest 1.27 patch; the image builds with golang:1.27 too
       - name: gofmt
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+        run: test -z "$(gofmt -l cmd internal)" || { gofmt -l cmd internal; exit 1; }
       - run: go vet ./...
+      # The database tests need PostgreSQL 16, which the runner image has;
+      # scripts/pgtest.sh starts a scratch server as the runner user, and
+      # PGTEST_REQUIRED makes a missing server a failure, not a skip.
+      - name: Scratch PostgreSQL 16
+        run: scripts/pgtest.sh start | sed -n 's/^export //p' | tr ' ' '\n' | tr -d "'" >> "$GITHUB_ENV"
       - name: test (race detector, coverage)
+        env:
+          PGTEST_REQUIRED: "1"
         run: go test -race -count=1 -coverprofile=cover.out ./...
       - run: go tool cover -func=cover.out | tail -1
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: SBOM (CycloneDX)
-        run: go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -main cmd/selfcheck -json -output sbom.json
+        run: |
+          for c in selfcheck alerts migrate sweeptask autopilot; do
+            go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -main cmd/$c -json -output sbom-$c.json .
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
-          path: sbom.json
+          path: sbom-*.json
 
   python:
     runs-on: ubuntu-24.04
@@ -48,6 +58,11 @@ jobs:
           python-version: "3.13"
       - run: pip install -r scripts/validate/requirements.txt
       - run: python -m unittest discover -s scripts/validate -v
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+      - name: Release verification (ML-DSA-65 signature and checksums, with tampering)
+        run: scripts/release/test_release.sh
 
   rootstore:
     runs-on: ubuntu-24.04
@@ -57,13 +72,15 @@ jobs:
           persist-credentials: false
       - name: Embedded Chrome Root Store matches the pinned Chromium commit
         run: scripts/rootstore.sh verify-remote
+      - name: Third-party source matches upstream
+        run: scripts/third-party.sh verify
 
   terraform:
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        dir: [org, bootstrap, images, stage0]
+        dir: [org, bootstrap, images, stage0, stage1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,9 +99,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build the image
-        run: docker build --build-arg REVISION=${{ github.sha }} -t selfcheck:ci .
-      - name: The image starts, serves the form and refuses an internal name
+      - name: RDS certificate bundle
+        run: scripts/rds-ca.sh fetch
+      - name: Build the four images
+        run: |
+          for t in selfcheck alerts migrate sweep; do
+            docker build --target "$t" --build-arg REVISION=${{ github.sha }} -t "$t:ci" .
+          done
+      - name: The self-check starts, serves the form and refuses an internal name
         run: |
           docker run -d --name selfcheck --read-only --cap-drop ALL -p 8080:8080 selfcheck:ci
           for i in $(seq 1 20); do curl -fsS localhost:8080/healthz && break; sleep 1; done
@@ -92,5 +114,14 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' 'localhost:8080/api/v0/check?host=localhost')" = 400
           docker logs selfcheck | grep -q '"msg":"listening"'
           docker logs selfcheck | grep -q '"revision":"${{ github.sha }}"'
+      - name: The other images start and refuse to run without their configuration
+        run: |
+          for t in alerts migrate sweep; do
+            if docker run --rm --read-only --cap-drop ALL "$t:ci" > "$t.log" 2>&1; then echo "$t ran without configuration"; exit 1; fi
+            cat "$t.log"
+            grep -q 'DATABASE_URL\|APP_PASSWORD\|SWEEP_BUCKET\|connect' "$t.log"
+          done
+          docker run --rm --entrypoint /migrate selfcheck:ci 2>/dev/null && exit 1 || true
+          docker run --rm --entrypoint /bin/sh selfcheck:ci -c true 2>/dev/null && { echo "the image has a shell"; exit 1; } || true
       - if: always()
         run: docker logs selfcheck || true

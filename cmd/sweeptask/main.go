@@ -5,7 +5,8 @@
 // The bucket is versioned, so overwriting "latest" loses nothing.
 //
 // Environment: SWEEP_BUCKET; optional TARGETS_KEY (targets.csv), RUN_KIND
-// (manual), AWS_REGION (us-east-1), PARALLEL (32), PROBE_IPV6, DEADLINE.
+// (manual), AWS_REGION (us-east-1), PARALLEL (32), PROBE_IPV6,
+// PROBE_EGRESS_IPV6, DEADLINE.
 package main
 
 import (
@@ -15,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"regexp"
 	"strconv"
@@ -37,7 +39,7 @@ func main() {
 			store := &s3obj.Client{Creds: creds, Region: cfg.region}
 			roots, lerr := chain.LoadChrome(chromeroots.Certs, chromeroots.Textproto)
 			if err = lerr; err == nil {
-				err = runSweep(context.Background(), cfg, store, sweep.NewChecker(roots, cfg.deadline, cfg.ipv6), time.Now().UTC(), log)
+				err = runSweep(context.Background(), cfg, store, sweep.NewChecker(roots, cfg.deadline, cfg.ipv6, cfg.own), time.Now().UTC(), log)
 			}
 		}
 	}
@@ -51,6 +53,7 @@ type config struct {
 	bucket, targetsKey, kind, region string
 	parallel                         int
 	ipv6                             bool
+	own                              netip.Prefix // PROBE_EGRESS_IPV6: our own network, refused as a target
 	deadline                         time.Time
 }
 
@@ -82,6 +85,13 @@ func load(getenv func(string) string) (config, error) {
 			errs = append(errs, fmt.Errorf("PARALLEL=%q: want 1 to 256", v))
 		}
 		c.parallel = n
+	}
+	if v := getenv("PROBE_EGRESS_IPV6"); v != "" {
+		p, err := netip.ParsePrefix(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("PROBE_EGRESS_IPV6=%q: want a prefix", v))
+		}
+		c.own = p.Masked()
 	}
 	if v := getenv("DEADLINE"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)
