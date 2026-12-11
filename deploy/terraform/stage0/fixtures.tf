@@ -176,7 +176,7 @@ resource "aws_route53_record" "fx_incomplete_caa" {
 
 resource "aws_instance" "fx_incomplete" {
   count                       = var.fixtures ? 1 : 0
-  ami                         = data.aws_ssm_parameter.al2023_arm[0].value
+  ami                         = data.aws_ssm_parameter.al2023_arm[0].insecure_value
   instance_type               = "t4g.nano"
   subnet_id                   = aws_subnet.public[0].id
   vpc_security_group_ids      = [aws_security_group.fx_incomplete[0].id]

@@ -94,16 +94,25 @@ resource "aws_sns_topic_subscription" "alerts" {
 locals {
   alarms = {
     "alb-5xx" = {
-      namespace = "AWS/ApplicationELB", metric = "HTTPCode_ELB_5XX_Count", stat = "Sum", threshold = 10,
-      dims = { LoadBalancer = aws_lb.site.arn_suffix }
+      namespace = "AWS/ApplicationELB"
+      metric    = "HTTPCode_ELB_5XX_Count"
+      stat      = "Sum"
+      threshold = 10
+      dims      = { LoadBalancer = aws_lb.site.arn_suffix }
     }
     "unhealthy-targets" = {
-      namespace = "AWS/ApplicationELB", metric = "UnHealthyHostCount", stat = "Maximum", threshold = 0,
-      dims = { LoadBalancer = aws_lb.site.arn_suffix, TargetGroup = aws_lb_target_group.app.arn_suffix }
+      namespace = "AWS/ApplicationELB"
+      metric    = "UnHealthyHostCount"
+      stat      = "Maximum"
+      threshold = 0
+      dims      = { LoadBalancer = aws_lb.site.arn_suffix, TargetGroup = aws_lb_target_group.app.arn_suffix }
     }
     "nat-port-allocation" = {
-      namespace = "AWS/NATGateway", metric = "ErrorPortAllocation", stat = "Sum", threshold = 0,
-      dims = { NatGatewayId = aws_nat_gateway.this.id }
+      namespace = "AWS/NATGateway"
+      metric    = "ErrorPortAllocation"
+      stat      = "Sum"
+      threshold = 0
+      dims      = { NatGatewayId = aws_nat_gateway.this.id }
     }
   }
 }
