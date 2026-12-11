@@ -92,3 +92,42 @@ func alert(s string) string {
 	}
 	return ""
 }
+
+// TestStackLaunchers: the HAProxy and Apache launchers serve TLS with a
+// classical list, as the lab runs need for baseline and rollback.
+func TestStackLaunchers(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	p := pki(t)
+	ctx := context.Background()
+	peer := GoPeer{Label: "go", Roots: p.Roots}
+	if bin, err := exec.LookPath("haproxy"); err == nil {
+		if ok, out := HAProxyCheck(bin, p, "X25519:P-256"); !ok {
+			t.Fatalf("haproxy -c: %s", out)
+		}
+		addr, stop, err := HAProxy(ctx, bin, p, "X25519:P-256")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := peer.Connect(ctx, addr, name)
+		stop()
+		if !r.OK || r.Version != "TLS 1.3" {
+			t.Fatalf("haproxy: %+v", r)
+		}
+	}
+	if bin, err := exec.LookPath("apache2"); err == nil {
+		addr, stop, err := Apache(ctx, bin, p, "X25519:P-256")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := peer.Connect(ctx, addr, name)
+		stop()
+		if !r.OK {
+			t.Fatalf("apache: %+v", r)
+		}
+		if _, _, err := Apache(ctx, bin, p, "X25519MLKEM768:X25519"); err == nil || !strings.Contains(err.Error(), "AH02312") {
+			t.Fatalf("apache with a list OpenSSL 3.0 rejects: %v", err)
+		}
+	}
+}

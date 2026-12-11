@@ -1,6 +1,6 @@
 // Package labruns is the record of lab runs: which key-exchange template
 // was run, on which server version, against which peers, and whether the
-// properties V2, V3, V5, V6 and V8 held. Those properties belong to a
+// properties V2 to V6 and V8 held. Those properties belong to a
 // template on a server version and a population of clients, not to one
 // repository, so they are established once in the lab and every change
 // cites the run for its template and version. A change with no passing run
@@ -101,7 +101,37 @@ func (r Run) Valid() bool {
 }
 
 // Properties every key-exchange run must report.
-var Required = []string{"V2", "V3", "V5", "V6", "V8"}
+var Required = []string{"V2", "V3", "V4", "V5", "V6", "V8"}
+
+// Advisory properties are reported and cited but do not withhold a
+// change: a V4 failure names a client that retries without the hybrid
+// after a failed handshake. The change is still an improvement for every
+// other client, and the pull request and the canary point at that one.
+var Advisory = map[string]bool{"V4": true}
+
+// MaxAge is how old a run may be and still stand behind a change. The lab
+// runs again every month (the rollback rehearsal of Stage 3, Section 12),
+// so a run older than a month and a few days means the rehearsal did not
+// run or did not pass, and the template is not offered until it does.
+const MaxAge = 35 * 24 * time.Hour
+
+// Verifies reports whether the run stands behind its template: every
+// property that is not advisory holds.
+func (r Run) Verifies() bool {
+	if len(r.Properties) == 0 {
+		return false
+	}
+	for _, p := range r.Properties {
+		if !p.Pass && !Advisory[p.Name] {
+			return false
+		}
+	}
+	return true
+}
+
+// Fresh reports whether the run is recent enough to stand behind a change
+// at the given time.
+func (r Run) Fresh(now time.Time) bool { return now.Sub(r.Finished) <= MaxAge }
 
 // Registry looks runs up by template and server version.
 type Registry struct{ runs []Run }

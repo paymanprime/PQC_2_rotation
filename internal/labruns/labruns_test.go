@@ -49,10 +49,32 @@ func TestRegistry(t *testing.T) {
 		t.Fatal("a run listed twice was accepted")
 	}
 	short := b
-	short.Properties = short.Properties[:4]
+	short.Properties = short.Properties[:len(Required)-1]
 	short.Seal()
 	if _, err := New([]Run{short}); err == nil {
 		t.Fatal("a run without V8 was accepted")
+	}
+}
+
+// TestAdvisoryAndAge: a V4 failure leaves the run standing behind its
+// template; any other failure does not; and a run stands for MaxAge.
+func TestAdvisoryAndAge(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	r := run("a", "openssh 9.6", t0, true)
+	for i := range r.Properties {
+		r.Properties[i].Pass = r.Properties[i].Name != "V4"
+	}
+	r.Seal()
+	if r.Pass || !r.Verifies() {
+		t.Fatalf("V4 alone failing: pass=%v verifies=%v", r.Pass, r.Verifies())
+	}
+	r.Properties[0].Pass = false
+	r.Seal()
+	if r.Verifies() {
+		t.Fatal("a failing V2 verifies")
+	}
+	if !r.Fresh(t0.Add(MaxAge)) || r.Fresh(t0.Add(MaxAge+time.Minute)) {
+		t.Fatal("age")
 	}
 }
 
@@ -67,7 +89,7 @@ func TestEmbedded(t *testing.T) {
 		t.Fatal("no runs embedded")
 	}
 	for _, r := range g.All() {
-		if r.Template == "" || r.Server == "" || len(r.Peers) == 0 || !r.Pass {
+		if r.Template == "" || r.Server == "" || len(r.Peers) == 0 || !r.Verifies() {
 			t.Errorf("run %s: %+v", r.ID, r)
 		}
 		if _, err := files.ReadFile("runs/" + r.ID + ".json"); err != nil {

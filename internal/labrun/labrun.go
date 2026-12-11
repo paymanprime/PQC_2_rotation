@@ -2,7 +2,9 @@
 // result as lab runs (internal/labruns). For each template it makes the
 // baseline server, applies the template's own edit to get the candidate,
 // rolls the edit back to get the rollback server, connects every peer to
-// all three through the recorder, and checks V2, V3, V5, V6 and V8.
+// all three through the recorder, and checks V2, V3, V5, V6 and V8; then
+// it runs every peer through the downgrade intermediary in front of the
+// candidate (V4).
 //
 // What it can run depends on the machine: the Go templates need the go
 // command, the sshd template needs OpenSSH and root. The nginx template
@@ -281,6 +283,10 @@ func GoRuns(ctx context.Context, o Options) ([]labruns.Run, error) {
 			stops = append(stops, stop)
 		}
 		m, err := lab.Run(ctx, roles, serverName, peers)
+		var v4 lab.Property
+		if err == nil {
+			_, v4 = lab.V4TLS(ctx, roles["candidate"], serverName, peers)
+		}
 		for _, s := range stops {
 			s()
 		}
@@ -289,7 +295,7 @@ func GoRuns(ctx context.Context, o Options) ([]labruns.Run, error) {
 		}
 		run := newRun(o, c.template, server, raw+" "+runtime.GOOS+"/"+runtime.GOARCH, describe(c.base), describe(cand), started)
 		addPeers(&run, m, versions)
-		run.Properties = properties(lab.Check(m, Budget, nil))
+		run.Properties = properties(withV4(lab.Check(m, Budget, nil), v4))
 		run.Finished = o.now()
 		run.Seal()
 		runs = append(runs, run)
@@ -363,6 +369,7 @@ func SSHDRun(ctx context.Context, o Options) (labruns.Run, error) {
 	if err != nil {
 		return labruns.Run{}, err
 	}
+	_, v4 := lab.V4SSH(ctx, roles["candidate"], peers)
 	o.logf("%s on %s: baseline %s; candidate %s", "kex/sshd@1", server, baseline, candidate)
 	run := newRun(o, "kex/sshd@1", server, info.Banner, baseline, candidate, started)
 	sum := func(x lab.SSHOutcome) string {
@@ -375,7 +382,7 @@ func SSHDRun(ctx context.Context, o Options) (labruns.Run, error) {
 		run.Peers = append(run.Peers, labruns.Peer{Name: b.Peer, Version: clientVersion, Baseline: sum(b),
 			Candidate: sum(m["candidate"][i]), Rollback: sum(m["rollback"][i])})
 	}
-	run.Properties = properties(lab.CheckSSH(m, Budget.ServerFirstFlightMax, nil))
+	run.Properties = properties(withV4(lab.CheckSSH(m, Budget.ServerFirstFlightMax, nil), v4))
 	run.Finished = o.now()
 	run.Seal()
 	return run, nil
@@ -434,11 +441,12 @@ func NginxRun(ctx context.Context, o Options, nginx string) (labruns.Run, error)
 	if err != nil {
 		return labruns.Run{}, err
 	}
+	_, v4 := lab.V4TLS(ctx, roles["candidate"], serverName, peers)
 	server := fmt.Sprintf("openssl %d.%d", ssl.Major, ssl.Minor)
 	o.logf("kex/nginx@1 on %s: baseline %s; candidate %s", server, baseline, candidate)
 	run := newRun(o, "kex/nginx@1", server, strings.TrimSpace(lastLines(string(out), 2)), "ssl_ecdh_curve "+baseline, "ssl_ecdh_curve "+candidate, started)
 	addPeers(&run, m, versions)
-	run.Properties = properties(lab.Check(m, Budget, nil))
+	run.Properties = properties(withV4(lab.Check(m, Budget, nil), v4))
 	run.Finished = o.now()
 	run.Seal()
 	return run, nil
@@ -469,15 +477,23 @@ func ELBRuns(ctx context.Context, o Options, listeners map[string]string, twinNa
 		if err != nil {
 			return nil, err
 		}
+		_, v4 := lab.V4TLS(ctx, c, twinName, peers)
 		server := "elb " + cur + " -> " + pq
 		run := newRun(o, "kex/elb-terraform@1", server, "Application Load Balancer policy twin", cur, pq, started)
 		addPeers(&run, m, versions)
-		run.Properties = properties(lab.Check(m, Budget, nil))
+		run.Properties = properties(withV4(lab.Check(m, Budget, nil), v4))
 		run.Finished = o.now()
 		run.Seal()
 		runs = append(runs, run)
 	}
 	return runs, nil
+}
+
+// withV4 adds V4 to the matrix properties, in order of their names.
+func withV4(ps []lab.Property, v4 lab.Property) []lab.Property {
+	out := append(append([]lab.Property(nil), ps...), v4)
+	slices.SortStableFunc(out, func(a, b lab.Property) int { return strings.Compare(a.ID[:2], b.ID[:2]) })
+	return out
 }
 
 func addPeers(run *labruns.Run, m lab.Matrix, versions map[string]string) {
@@ -493,6 +509,42 @@ func lastLines(s string, n int) string {
 		ls = ls[len(ls)-n:]
 	}
 	return strings.Join(ls, "; ")
+}
+
+// Prune removes the run files in dir that the given runs supersede: same
+// template, server version and place, finished earlier. The registry uses
+// the latest run anyway; pruning keeps the embedded set to one run each.
+// It returns the paths removed.
+func Prune(dir string, runs []labruns.Run) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return removed, err
+		}
+		var old labruns.Run
+		if json.Unmarshal(b, &old) != nil || old.Schema != labruns.Schema {
+			continue
+		}
+		for _, r := range runs {
+			if r.ID != old.ID && r.Template == old.Template && r.Server == old.Server && r.Where == old.Where && old.Finished.Before(r.Finished) {
+				if err := os.Remove(p); err != nil {
+					return removed, err
+				}
+				removed = append(removed, p)
+				break
+			}
+		}
+	}
+	return removed, nil
 }
 
 // Write stores runs as indented JSON files named by their identifiers.

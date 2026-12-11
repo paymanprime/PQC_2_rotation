@@ -206,16 +206,28 @@ func (p *Platform) labFor(template, server string) ([]verify.Result, string, boo
 		if server == "unknown" || strings.Contains(server, ">=") {
 			why += "; answer which version the server runs and the next scan looks again"
 		}
-		return []verify.Result{{Property: "V2, V3, V5, V6 in the lab", Pass: false, Detail: "not run: " + why}}, "", false
+		return []verify.Result{{Property: "V2 to V6 in the lab", Pass: false, Detail: "not run: " + why}}, "", false
 	}
 	var out []verify.Result
 	for _, pr := range run.Properties {
-		if pr.Name == "V8" {
-			continue // the scan's own V8 covers the change itself
+		if pr.Name == "V8" && pr.Pass {
+			continue // the scan's own V8 covers the change itself; the lab's is the rehearsal
 		}
-		out = append(out, verify.Result{Property: pr.Name + " (lab run " + run.ID + ")", Pass: pr.Pass, Detail: pr.Detail})
+		r := verify.Result{Property: pr.Name + " (lab run " + run.ID + ")", Pass: pr.Pass, Detail: pr.Detail, Advisory: labruns.Advisory[pr.Name]}
+		if pr.Name == "V8" {
+			r.Property = "V8 rollback rehearsal (lab run " + run.ID + ")"
+		}
+		if !pr.Pass && len(pr.Failures) > 0 {
+			r.Detail += ": " + strings.Join(pr.Failures, "; ")
+		}
+		out = append(out, r)
 	}
-	return out, run.ID, run.Pass
+	if !run.Fresh(p.now()) {
+		out = append(out, verify.Result{Property: "Monthly rehearsal", Pass: false, Detail: fmt.Sprintf("lab run %s finished %s, more than %d days ago: "+
+			"the template is offered again when the month's rehearsal has run and passed", run.ID, run.Finished.UTC().Format("2 Jan 2006"), int(labruns.MaxAge.Hours()/24))})
+		return out, run.ID, false
+	}
+	return out, run.ID, run.Verifies()
 }
 
 // RequestPR is what the board calls when a person asks for a pull request.
@@ -266,11 +278,7 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	for _, f := range b.Files {
 		req.Files = append(req.Files, ghapp.FileChange{Path: f.Path, BeforeSHA256: f.BeforeSHA256, After: f.After})
 	}
-	var results []struct {
-		Property string
-		Pass     bool
-		Detail   string
-	}
+	var results []verify.Result
 	json.Unmarshal(c.Results, &results)
 	check := &ghapp.CheckRun{Name: "Rotation Autopilot verification", Conclusion: "success", Title: "Offline checks pass"}
 	if c.LabRun != "" {
@@ -279,7 +287,13 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	var lines []string
 	for _, r := range results {
 		mark := "pass"
-		if !r.Pass {
+		switch {
+		case !r.Pass && r.Advisory:
+			mark = "ADVISORY"
+			if check.Conclusion == "success" {
+				check.Conclusion, check.Title = "neutral", "Checks pass; the lab names clients that downgrade under attack (V4)"
+			}
+		case !r.Pass:
 			mark, check.Conclusion, check.Title = "FAIL", "failure", "An offline check failed"
 		}
 		lines = append(lines, fmt.Sprintf("- %s %s: %s", mark, r.Property, r.Detail))

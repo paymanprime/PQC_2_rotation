@@ -6,8 +6,8 @@
   "server_detail": "go1.27.5 linux/amd64",
   "where": "sandbox",
   "tool": "labrun/1",
-  "started": "2026-12-11T21:35:47.662643457Z",
-  "finished": "2026-12-11T21:35:48.642593557Z",
+  "started": "2026-12-11T23:22:47.723366102Z",
+  "finished": "2026-12-11T23:22:48.728050956Z",
   "baseline": "go.mod: go 1.27; //go:debug tlsmlkem=0",
   "candidate": "go.mod: go 1.27",
   "peers": [
@@ -73,6 +73,11 @@
       "detail": "preserves compatibility: all peers"
     },
     {
+      "name": "V4",
+      "pass": true,
+      "detail": "resists downgrade: 13 attacks on 2 hybrid peers: each refused or kept the hybrid"
+    },
+    {
       "name": "V5",
       "pass": true,
       "detail": "changes nothing else: all peers"
@@ -89,5 +94,5 @@
     }
   ],
   "pass": true,
-  "digest": "3ed3929b2b7b98464f3bdae92d24da688c12fd6ddced7e371c10ed1aaffb001e"
+  "digest": "e599a5026c722a7a8d83c133bf6102517494c0b32a27eaaafbe78109fcced875"
 }

@@ -103,3 +103,29 @@ func TestV4SSH(t *testing.T) {
 	}
 	t.Logf("retry after failure: %s (silent downgrade)", retry.Kex)
 }
+
+// TestV4Property is V4 as labrun records it: the matrix's peers pass; a
+// peer that retries classically fails it and is named.
+func TestV4Property(t *testing.T) {
+	p := pki(t)
+	ctx := context.Background()
+	addr, stop, _ := GoServer(p, []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256})
+	defer stop()
+	good := []Peer{GoPeer{Label: "go default", Roots: p.Roots}, GoPeer{Label: "go X25519 only", Roots: p.Roots, Curves: []tls.CurveID{tls.X25519}}}
+	outs, v4 := V4TLS(ctx, addr, name, good)
+	if !v4.Pass || len(outs) != 10 {
+		t.Fatalf("matrix peers: %+v %d", v4, len(outs))
+	}
+	t.Logf("%s: %s", v4.ID, v4.Detail)
+	retry := FallbackPeer{Label: "go with classical retry", First: GoPeer{Label: "a", Roots: p.Roots},
+		Fallback: GoPeer{Label: "b", Roots: p.Roots, Curves: []tls.CurveID{tls.X25519, tls.CurveP256}}}
+	_, v4 = V4TLS(ctx, addr, name, append(good, retry))
+	if v4.Pass || len(v4.Failures) == 0 || !strings.Contains(v4.Failures[0], "go with classical retry") {
+		t.Fatalf("retrying peer: %+v", v4)
+	}
+	t.Logf("%s: %s; %s", v4.ID, v4.Detail, v4.Failures[0])
+	_, v4 = V4TLS(ctx, addr, name, good[1:])
+	if v4.Pass {
+		t.Fatal("V4 passed with no hybrid peer")
+	}
+}

@@ -6,8 +6,8 @@
   "server_detail": "go1.27.5 linux/amd64",
   "where": "sandbox",
   "tool": "labrun/1",
-  "started": "2026-12-11T21:35:44.792961298Z",
-  "finished": "2026-12-11T21:35:47.662468733Z",
+  "started": "2026-12-11T23:22:46.704769494Z",
+  "finished": "2026-12-11T23:22:47.723178552Z",
   "baseline": "go.mod: go 1.27; CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}",
   "candidate": "go.mod: go 1.27; CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}",
   "peers": [
@@ -73,6 +73,11 @@
       "detail": "preserves compatibility: all peers"
     },
     {
+      "name": "V4",
+      "pass": true,
+      "detail": "resists downgrade: 13 attacks on 2 hybrid peers: each refused or kept the hybrid"
+    },
+    {
       "name": "V5",
       "pass": true,
       "detail": "changes nothing else: all peers"
@@ -89,5 +94,5 @@
     }
   ],
   "pass": true,
-  "digest": "c9a35200c71faa4b2c81c1f68930abfd2a92d1e4f9f5bd513dfa01de7992fa71"
+  "digest": "50f6efea7da07bb76f9206a962bb94b7f6d1bce4ea33d6760762be5a433007d0"
 }

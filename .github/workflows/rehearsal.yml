@@ -1,0 +1,101 @@
+# The monthly rollback rehearsal (Stage 3, Section 12). On the first Tuesday
+# of each month it runs every key-exchange template in the lab matrix again:
+# baseline, candidate and rollback servers, every peer, V2 to V6 and V8, and
+# V4 through the downgrade intermediary. The new runs replace the ones they
+# supersede in internal/labruns/runs, in a pull request for a person to
+# review and merge. A run stands behind its template for 35 days
+# (labruns.MaxAge), so a release with this month's runs must follow; a
+# template whose rehearsal fails is withdrawn when that run is merged.
+#
+# The lab host runs the same rehearsal with -where lab on its own schedule
+# (deploy/terraform/stage3, aws_scheduler_schedule.rehearsal); those runs
+# are committed the same way.
+#
+# A pull request opened with this workflow's token does not start other
+# workflows; close and reopen it, or push to it, to run CI.
+name: rehearsal
+on:
+  schedule:
+    - cron: "17 2 1-7 * *" # 02:17 UTC on the first seven days; the job runs on the Tuesday among them
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rehearsal
+  cancel-in-progress: false
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: First Tuesday only
+        id: day
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || [ "$(date -u +%u)" = 2 ]; then
+            echo "run=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=no" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.day.outputs.run == 'yes'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.day.outputs.run == 'yes'
+        with:
+          go-version: "1.27.x"
+      # Debian 13: Go 1.27, OpenSSH 10, and nginx on OpenSSL 3.5.
+      - name: Rehearse on Debian 13
+        id: debian
+        if: steps.day.outputs.run == 'yes'
+        continue-on-error: true
+        run: |
+          docker build -f deploy/lab/Dockerfile -t autopilot-labrun .
+          docker run --rm -v "$PWD/internal/labruns/runs:/out" autopilot-labrun \
+            -out /out -where sandbox -only go,sshd,nginx -nginx /usr/sbin/nginx -prune -strict
+      # Ubuntu 24.04: OpenSSH 9.6, the version most customers' servers run.
+      - name: Rehearse sshd on Ubuntu 24.04
+        id: ubuntu
+        if: steps.day.outputs.run == 'yes'
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-server openssh-client
+          sudo systemctl stop ssh || true
+          go build -o labrun ./cmd/labrun
+          sudo ./labrun -out internal/labruns/runs -where sandbox -only sshd -prune -strict
+      - name: The runs load
+        if: steps.day.outputs.run == 'yes'
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" internal/labruns/runs
+          go test -count=1 ./internal/labruns
+      - name: Open the pull request
+        if: steps.day.outputs.run == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEBIAN: ${{ steps.debian.outcome }}
+          UBUNTU: ${{ steps.ubuntu.outcome }}
+        run: |
+          git add -A internal/labruns/runs
+          if git diff --cached --quiet; then
+            echo "no new runs"
+            exit 0
+          fi
+          day="$(date -u +%F)"
+          branch="rehearsal/$day"
+          git config user.name "rotation-autopilot rehearsal"
+          git config user.email "rehearsal@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -q -m "Monthly rehearsal, $day"
+          git push -q origin "$branch"
+          verdict="every template's rehearsal passed"
+          if [ "$DEBIAN" != success ] || [ "$UBUNTU" != success ]; then
+            verdict="**a rehearsal failed** (Debian 13: $DEBIAN, Ubuntu 24.04: $UBUNTU): merging withdraws the failing templates until they are fixed"
+          fi
+          gh pr create --base main --head "$branch" --title "Monthly rehearsal, $day" --body "The lab runs of this month's rollback rehearsal: $verdict.
+
+          Review each run (baseline, candidate, every peer in all three roles, the properties) before merging. A run stands behind its template for 35 days, so release after merging."
+      - name: Fail when a rehearsal failed
+        if: steps.day.outputs.run == 'yes' && (steps.debian.outcome != 'success' || steps.ubuntu.outcome != 'success')
+        run: exit 1

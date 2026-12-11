@@ -30,6 +30,8 @@ type Result struct {
 	Property string `json:"property"`
 	Pass     bool   `json:"pass"`
 	Detail   string `json:"detail"`
+	// Advisory results are reported but do not withhold the change (V4).
+	Advisory bool `json:"advisory,omitempty"`
 }
 
 // maxLines is the most lines a template may change in the file it edits,

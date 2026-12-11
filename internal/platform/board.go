@@ -366,9 +366,9 @@ and every later scan of it uses it.</p></form></div>{{end}}
 {{if eq .Status "unverified"}}<div class="card err">No lab run stands behind <code>{{.Template}}</code> on <code>{{.Server}}</code>, so this change cannot be opened as a pull request yet.
 {{if $.Content.Fact}}If the version is not the one the server runs, answer the question above.{{end}}</div>{{end}}
 <div class="card"><dl><dt>Template</dt><dd><code>{{.Template}}</code></dd>{{with .Server}}<dt>Server</dt><dd><code>{{.}}</code></dd>{{end}}
-{{with $.Content.Lab}}<dt>Lab run</dt><dd><code>{{.ID}}</code>: {{len .Peers}} peers, {{.Where}}, {{.Finished.UTC.Format "2 Jan 2006"}}, {{if .Pass}}<span class="ok">all properties hold</span>{{else}}<span class="no">a property fails</span>{{end}}</dd>{{end}}
+{{with $.Content.Lab}}<dt>Lab run</dt><dd><code>{{.ID}}</code>: {{len .Peers}} peers, {{.Where}}, {{.Finished.UTC.Format "2 Jan 2006"}}, {{if .Pass}}<span class="ok">all properties hold</span>{{else if .Verifies}}<span class="ok">the required properties hold</span>{{else}}<span class="no">a property fails</span>{{end}}</dd>{{end}}
 {{if .PR}}<dt>Pull request</dt><dd><a href="{{$.Content.PRURL}}">#{{.PR}}</a></dd>{{end}}</dl>
-<ul class="checks">{{range $.Content.Results}}<li>{{if .Pass}}<span class="ok">✓</span>{{else}}<span class="no">✗</span>{{end}} <b>{{.Property}}</b>: {{.Detail}}</li>{{end}}</ul></div>
+<ul class="checks">{{range $.Content.Results}}<li>{{if .Pass}}<span class="ok">✓</span>{{else if .Advisory}}<span class="b warn">advisory</span>{{else}}<span class="no">✗</span>{{end}} <b>{{.Property}}</b>: {{.Detail}}</li>{{end}}</ul></div>
 {{if or (eq .Status "verified") (eq .Status "open")}}<form method="post" action="../c/{{.ID}}/pr"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>{{if .PR}}Update the pull request{{else}}Open a pull request{{end}}</button></form>{{end}}
 <pre>{{.Diff}}</pre>
 {{range $.Content.Canaries}}<div class="card">Canary <a href="/t/{{$.Tenant}}/canary/{{.ID}}"><span class="b {{badge .State}}">{{.State}}</span></a>

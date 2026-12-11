@@ -240,7 +240,7 @@ func TestOperations(t *testing.T) {
 			cites++
 		}
 	}
-	if c.Status != "verified" || c.LabRun != "run-nginx-35" || cites != 4 {
+	if c.Status != "verified" || c.LabRun != "run-nginx-35" || cites != 5 { // V2 to V6
 		t.Fatalf("with a passing run: %s %s %+v", c.Status, c.LabRun, results)
 	}
 	if err := e.p.RequestPR(ctx, ta, c.ID); err != nil {

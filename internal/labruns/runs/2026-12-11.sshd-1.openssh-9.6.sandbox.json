@@ -6,8 +6,8 @@
   "server_detail": "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20",
   "where": "sandbox",
   "tool": "labrun/1",
-  "started": "2026-12-11T21:35:50.543117026Z",
-  "finished": "2026-12-11T21:35:51.499282698Z",
+  "started": "2026-12-11T23:22:50.689806119Z",
+  "finished": "2026-12-11T23:22:52.164848466Z",
   "baseline": "KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256",
   "candidate": "KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256",
   "peers": [
@@ -35,9 +35,9 @@
     {
       "name": "ssh sntrup761x25519-sha512@openssh.com only",
       "version": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
-      "baseline": "refused: Unable to negotiate with 127.0.0.1 port 35185: no matching key exchange method found. Their offer: curve25519-sha256,ecdh-sha2-nistp256,ext-info-s,kex-strict-s-v00@openssh.com",
+      "baseline": "refused: Unable to negotiate with 127.0.0.1 port 41057: no matching key exchange method found. Their offer: curve25519-sha256,ecdh-sha2-nistp256,ext-info-s,kex-strict-s-v00@openssh.com",
       "candidate": "sntrup761x25519-sha512@openssh.com, 2171 server bytes before encryption",
-      "rollback": "refused: Unable to negotiate with 127.0.0.1 port 44473: no matching key exchange method found. Their offer: curve25519-sha256,ecdh-sha2-nistp256,ext-info-s,kex-strict-s-v00@openssh.com"
+      "rollback": "refused: Unable to negotiate with 127.0.0.1 port 42195: no matching key exchange method found. Their offer: curve25519-sha256,ecdh-sha2-nistp256,ext-info-s,kex-strict-s-v00@openssh.com"
     }
   ],
   "properties": [
@@ -50,6 +50,11 @@
       "name": "V3",
       "pass": true,
       "detail": "preserves compatibility: all 4 peers"
+    },
+    {
+      "name": "V4",
+      "pass": true,
+      "detail": "resists downgrade: 2 post-quantum peers: each refused with its methods stripped"
     },
     {
       "name": "V5",
@@ -68,5 +73,5 @@
     }
   ],
   "pass": true,
-  "digest": "b05ad4acb5969628b08b3ed1262477d7df8c55ce7da947f0ab58874dc8f21208"
+  "digest": "878dd2d4801f888ed6262dbf0e7e9b2e5d562060508094161d4db0ee835bb755"
 }

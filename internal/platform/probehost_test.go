@@ -3,6 +3,7 @@ package platform
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/paymanprime/rotation_pqc/internal/labruns"
 )
@@ -33,9 +34,11 @@ func TestLabFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Platform{Labs: reg}
+	// At the time of the run: freshness is TestLabForRehearsalAndV4's.
+	run, _ := reg.For("kex/sshd@1", "openssh 9.6")
+	p := &Platform{Labs: reg, Now: func() time.Time { return run.Finished }}
 	rs, id, ok := p.labFor("kex/sshd@1", "openssh 9.6")
-	if !ok || id == "" || len(rs) != 4 {
+	if !ok || id == "" || len(rs) != 5 {
 		t.Fatalf("sshd on 9.6: %v %s %+v", ok, id, rs)
 	}
 	for _, r := range rs {

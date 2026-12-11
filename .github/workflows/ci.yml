@@ -86,6 +86,14 @@ jobs:
       - run: |
           mkdir -p runs
           docker run --rm -v "$PWD/runs:/out" autopilot-labrun -out /out -where sandbox -only go,sshd,nginx -nginx /usr/sbin/nginx
+      # The HAProxy and Apache templates' first runs on OpenSSL 3.5 (Stage 3,
+      # S2.7b): kept as artifacts for review, not yet part of the monthly
+      # rehearsal, so a launcher problem here does not fail the build.
+      - name: HAProxy and Apache on OpenSSL 3.5
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD/runs:/out" autopilot-labrun -out /out -where sandbox -only haproxy,apache \
+            -haproxy /usr/sbin/haproxy -apache /usr/sbin/apache2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lab-runs

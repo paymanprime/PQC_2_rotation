@@ -4,12 +4,19 @@
 // before committing them: a run there lets the App open pull requests for
 // its template on its server version.
 //
-//	labrun [-out dir] [-where sandbox|lab] [-only go,sshd,nginx,elb]
-//	       [-nginx path] [-twin listeners.json -twin-name name -twin-ca ca.pem]
+//	labrun [-out dir] [-where sandbox|lab] [-only go,sshd,nginx,haproxy,apache,elb]
+//	       [-nginx path] [-haproxy path] [-apache path]
+//	       [-twin listeners.json -twin-name name -twin-ca ca.pem]
+//	       [-prune] [-strict]
+//
+// -prune removes the runs in -out that the new ones supersede (same
+// template, server version and place), so the embedded set keeps one run
+// each. -strict exits 1 when a run does not verify its template: the
+// monthly rehearsal uses it so that a failing rollback is seen.
 //
 // The Go templates need the go command; the sshd template needs OpenSSH
-// and root; the nginx template needs an nginx built with OpenSSL 3.5 or
-// later (deploy/lab/nginx-openssl35.Dockerfile builds one); the
+// and root; the nginx, HAProxy and Apache templates need servers that run
+// with OpenSSL 3.5 or later (deploy/lab/Dockerfile has Debian 13's); the
 // load-balancer template needs the policy twin, whose listeners come from
 // `terraform output -json twin_listeners` in deploy/terraform/lab. Runs
 // are labelled with -where: "lab" is the isolated lab VPC, "sandbox" any
@@ -35,11 +42,15 @@ import (
 func main() {
 	out := flag.String("out", "internal/labruns/runs", "directory to write runs to")
 	where := flag.String("where", "sandbox", "sandbox or lab")
-	only := flag.String("only", "go,sshd", "templates to run: go, sshd, nginx, elb")
+	only := flag.String("only", "go,sshd", "templates to run: go, sshd, nginx, haproxy, apache, elb")
 	nginx := flag.String("nginx", "", "nginx binary built with OpenSSL 3.5 or later")
+	haproxy := flag.String("haproxy", "", "haproxy binary running with OpenSSL 3.5 or later")
+	apache := flag.String("apache", "", "apache2 binary whose mod_ssl loads OpenSSL 3.5 or later")
 	twin := flag.String("twin", "", "JSON map of policy name to host:port (terraform output -json twin_listeners)")
 	twinName := flag.String("twin-name", "", "the name on the twin's certificate")
 	twinCA := flag.String("twin-ca", "", "PEM roots that verify the twin's certificate (default: the system's)")
+	prune := flag.Bool("prune", false, "remove the runs in -out that the new runs supersede")
+	strict := flag.Bool("strict", false, "exit 1 when a run does not verify its template")
 	flag.Parse()
 	if *where != "sandbox" && *where != "lab" {
 		fmt.Fprintln(os.Stderr, "-where must be sandbox or lab")
@@ -102,6 +113,22 @@ func main() {
 			runs = append(runs, r)
 		}
 	}
+	for _, st := range []struct {
+		name, bin string
+		run       func(context.Context, labrun.Options, string) (labruns.Run, error)
+	}{{"haproxy", *haproxy, labrun.HAProxyRun}, {"apache", *apache, labrun.ApacheRun}} {
+		if !want[st.name] {
+			continue
+		}
+		if st.bin == "" {
+			fmt.Fprintf(os.Stderr, "skipping the %s template: no -%s\n", st.name, st.name)
+		} else if r, err := st.run(ctx, o, st.bin); err != nil {
+			fmt.Fprintf(os.Stderr, "%s template: %v\n", st.name, err)
+			failed = true
+		} else {
+			runs = append(runs, r)
+		}
+	}
 	if want["elb"] {
 		if *twin == "" || *twinName == "" {
 			fmt.Fprintln(os.Stderr, "skipping the load-balancer template: no -twin and -twin-name")
@@ -112,6 +139,16 @@ func main() {
 			runs = append(runs, rs...)
 		}
 	}
+	if *prune {
+		removed, err := labrun.Prune(*out, runs)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		for _, p := range removed {
+			fmt.Printf("superseded  %s\n", p)
+		}
+	}
 	paths, err := labrun.Write(*out, runs)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -119,8 +156,11 @@ func main() {
 	}
 	for i, r := range runs {
 		verdict := "PASS"
-		if !r.Pass {
-			verdict = "FAIL"
+		switch {
+		case !r.Verifies():
+			verdict, failed = "FAIL", failed || *strict
+		case !r.Pass:
+			verdict = "PASS*" // an advisory property (V4) names a peer
 		}
 		fmt.Printf("%s  %-18s %-12s %d peers  %s\n", verdict, r.Template, r.Server, len(r.Peers), paths[i])
 		for _, p := range r.Properties {
