@@ -1,0 +1,23 @@
+# Build output
+/selfcheck
+/validate
+/ccadb-pem
+*.test
+cover.out
+sbom.json
+
+# Validation run output
+breadth.csv
+agreement.md
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+.terraform.tfstate.lock.info
+
+# Python
+__pycache__/
+*.pyc
