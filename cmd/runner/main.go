@@ -24,6 +24,9 @@ import (
 	"github.com/paymanprime/rotation_pqc/internal/runner"
 )
 
+// version is set at build time (-ldflags "-X main.version=1.5.0").
+var version = "dev"
+
 type Config struct {
 	Control string       `json:"control"`
 	CAFile  string       `json:"ca_file"`
@@ -88,6 +91,8 @@ func main() {
 			os.Exit(1)
 		}
 		log.Info("enrolled", "subject", cfg.Certificates[0].Leaf.Subject.String())
+	case "version":
+		fmt.Println(version)
 	case "run":
 		fs := flag.NewFlagSet("run", flag.ExitOnError)
 		path := fs.String("config", "/etc/autopilot-runner/runner.json", "configuration")
@@ -113,7 +118,18 @@ func main() {
 		}
 		r := &runner.Runner{Control: c.Control, Allow: c.Allow, TLS: tlsCfg, Resolve: resolve, Dialer: &net.Dialer{Timeout: 5 * time.Second}}
 		backoff := time.Second
+		greeted := false
 		for ctx.Err() == nil {
+			if !greeted {
+				// Tell the control plane what this runner may do; the list is
+				// still checked here before every job.
+				if err := r.SayHello(ctx, version); err != nil {
+					log.Warn("hello", "err", err)
+				} else {
+					greeted = true
+					log.Info("started", "version", version, "probe", c.Allow.Probe, "logs", c.Allow.Logs)
+				}
+			}
 			if runner.NeedsRenewal(r.TLS, time.Now()) {
 				if next, err := runner.Renew(ctx, c.Control, r.TLS); err != nil {
 					log.Warn("renew", "err", err)

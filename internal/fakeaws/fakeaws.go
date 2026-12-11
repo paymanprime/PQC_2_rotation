@@ -3,8 +3,10 @@ package fakeaws
 import (
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,7 +24,7 @@ import (
 // identifier on AssumeRole, the session token afterwards, and ACM's
 // default filters (RSA_2048 only; N2 hierarchies only when asked).
 func New() *Server {
-	s := &Server{Roles: map[string]string{}, Objects: map[string][]byte{}, Keys: map[string]*rsa.PrivateKey{}, ECKeys: map[string]*ecdsa.PrivateKey{}, tasks: map[string]*fakeTask{}, token: map[string]string{}}
+	s := &Server{Roles: map[string]string{}, Objects: map[string][]byte{}, Keys: map[string]*rsa.PrivateKey{}, ECKeys: map[string]*ecdsa.PrivateKey{}, MLDSAKeys: map[string]*mldsa.PrivateKey{}, tasks: map[string]*fakeTask{}, token: map[string]string{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
@@ -45,8 +47,10 @@ type Server struct {
 	Keys map[string]*rsa.PrivateKey
 	// ECKeys are ECC_NIST_P384 signing keys (the runner CA).
 	ECKeys map[string]*ecdsa.PrivateKey
-	tasks  map[string]*fakeTask
-	token  map[string]string
+	// MLDSAKeys are ML_DSA_65 signing keys (the runner CA from Stage 3).
+	MLDSAKeys map[string]*mldsa.PrivateKey
+	tasks     map[string]*fakeTask
+	token     map[string]string
 }
 
 type fakeTask struct {
@@ -87,6 +91,28 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.Write(b)
+		case r.Header.Get("X-Amz-Target") == "TrentService.GetPublicKey":
+			var in struct {
+				KeyID string `json:"KeyId"`
+			}
+			json.Unmarshal(body, &in)
+			s.mu.Lock()
+			var pub any
+			if k, ok := s.ECKeys[in.KeyID]; ok {
+				pub = &k.PublicKey
+			} else if k, ok := s.MLDSAKeys[in.KeyID]; ok {
+				pub = k.PublicKey()
+			} else if k, ok := s.Keys[in.KeyID]; ok {
+				pub = &k.PublicKey
+			}
+			s.Calls = append(s.Calls, "kms:GetPublicKey "+in.KeyID)
+			s.mu.Unlock()
+			if pub == nil || !strings.Contains(auth, "/kms/aws4_request") {
+				http.Error(w, `{"__type":"NotFoundException"}`, 400)
+				return
+			}
+			der, _ := x509.MarshalPKIXPublicKey(pub)
+			json.NewEncoder(w).Encode(map[string]any{"KeyId": in.KeyID, "PublicKey": der})
 		case r.Header.Get("X-Amz-Target") == "TrentService.Sign":
 			var in struct {
 				KeyID            string `json:"KeyId"`
@@ -98,8 +124,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			k, ok := s.Keys[in.KeyID]
 			ek, eok := s.ECKeys[in.KeyID]
+			mk, mok := s.MLDSAKeys[in.KeyID]
 			s.Calls = append(s.Calls, "kms:Sign "+in.KeyID)
 			s.mu.Unlock()
+			if mok && strings.Contains(auth, "/kms/aws4_request") && in.MessageType == "RAW" && in.SigningAlgorithm == "ML_DSA_SHAKE_256" && len(in.Message) <= 4096 {
+				sig, _ := mk.Sign(rand.Reader, in.Message, &mldsa.Options{})
+				json.NewEncoder(w).Encode(map[string]any{"KeyId": in.KeyID, "Signature": sig, "SigningAlgorithm": in.SigningAlgorithm})
+				return
+			}
 			if eok && strings.Contains(auth, "/kms/aws4_request") && in.MessageType == "DIGEST" && in.SigningAlgorithm == "ECDSA_SHA_384" && len(in.Message) == 48 {
 				sig, _ := ecdsa.SignASN1(rand.Reader, ek, in.Message) // KMS returns DER-encoded ECDSA signatures
 				json.NewEncoder(w).Encode(map[string]any{"KeyId": in.KeyID, "Signature": sig, "SigningAlgorithm": in.SigningAlgorithm})

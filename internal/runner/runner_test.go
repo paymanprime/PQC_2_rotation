@@ -2,13 +2,13 @@ package runner
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,17 +24,36 @@ import (
 	"github.com/paymanprime/rotation_pqc/internal/probe"
 )
 
-func ca(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, tls.Certificate) {
+// ca makes a runner CA and the endpoint's certificate the way production
+// does: ML-DSA-65 keys, the certificate issued by Control.ServerCertificate.
+func ca(t *testing.T) (*x509.Certificate, crypto.Signer, tls.Certificate) {
+	key, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	c, err := NewCA(key, "Autopilot runner CA (test)", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	skey, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	srv, err := (&Control{CA: c, CAKey: key}).ServerCertificate(skey, []string{"runner.test", "127.0.0.1"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, key, srv
+}
+
+// caP384 is the classical CA the endpoint also accepts (a KMS ECC_NIST_P384
+// key), for an account where ML-DSA keys are not available.
+func caP384(t *testing.T) (*x509.Certificate, crypto.Signer, tls.Certificate) {
 	key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Autopilot runner CA (test)"}, IsCA: true,
-		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	c, _ := x509.ParseCertificate(der)
+	c, err := NewCA(key, "Autopilot runner CA (P-384 test)", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
 	skey, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	st := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "runner.test"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	sder, _ := x509.CreateCertificate(rand.Reader, st, c, &skey.PublicKey, key)
-	return c, key, tls.Certificate{Certificate: [][]byte{sder}, PrivateKey: skey}
+	srv, err := (&Control{CA: c, CAKey: key}).ServerCertificate(skey, []string{"runner.test", "127.0.0.1"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, key, srv
 }
 
 // tlsServer counts the connections it accepts.
@@ -77,6 +96,14 @@ func TestRunner(t *testing.T) {
 	if g := tap.LastServerFlight().Group; g != probe.GroupX25519MLKEM768 {
 		t.Fatalf("channel group %s", probe.GroupName(g))
 	}
+	// Both ends authenticate with ML-DSA-65: the runner's certificate, the
+	// endpoint's and the CA's.
+	if l := cfg.Certificates[0].Leaf; l.PublicKeyAlgorithm != x509.MLDSA || l.SignatureAlgorithm != x509.MLDSA65 {
+		t.Fatalf("runner certificate: %v key, %v signature", l.PublicKeyAlgorithm, l.SignatureAlgorithm)
+	}
+	if srvCert.Leaf.PublicKeyAlgorithm != x509.MLDSA || caCert.SignatureAlgorithm != x509.MLDSA65 {
+		t.Fatal("endpoint or CA certificate is not ML-DSA")
+	}
 	if _, err := Enrol(context.Background(), control, tok, roots); err == nil {
 		t.Fatal("enrolment token reused")
 	}
@@ -113,7 +140,7 @@ func TestRunner(t *testing.T) {
 			break
 		}
 	}
-	res := ctl.Results
+	res := ctl.Mem.Results()
 	if len(res) != 6 {
 		t.Fatalf("%d results", len(res))
 	}
@@ -133,7 +160,7 @@ func TestRunner(t *testing.T) {
 	for _, id := range []string{"j2", "j3", "j5", "j6"} {
 		t.Logf("%s refused: %s", id, res[id].Refused)
 	}
-	t.Logf("channel: TLS 1.3, %s; runner certificate issued to tenant t-acme", probe.GroupName(probe.GroupX25519MLKEM768))
+	t.Logf("channel: TLS 1.3, %s, ML-DSA-65 certificates on both sides; runner certificate issued to tenant t-acme", probe.GroupName(probe.GroupX25519MLKEM768))
 }
 
 func TestIdentityRoundTrip(t *testing.T) {
@@ -162,8 +189,8 @@ func TestIdentityRoundTrip(t *testing.T) {
 	}
 	ctl.Enqueue("t-acme", Job{ID: "x", Kind: "nope"})
 	r := &Runner{Control: srv.URL, TLS: again, Wait: 1}
-	if ran, err := r.Once(context.Background()); !ran || err != nil || ctl.Results["x"].Refused == "" {
-		t.Fatalf("restarted runner: %v %v %+v", ran, err, ctl.Results)
+	if ran, err := r.Once(context.Background()); !ran || err != nil || ctl.Mem.Results()["x"].Refused == "" {
+		t.Fatalf("restarted runner: %v %v %+v", ran, err, ctl.Mem.Results())
 	}
 }
 
@@ -196,7 +223,14 @@ func TestRenewAndRevoke(t *testing.T) {
 	if _, err := Renew(ctx, srv.URL, ChannelTLS(roots)); err == nil {
 		t.Fatal("renewed without a certificate")
 	}
-	ctl.Revoke(nl.SerialNumber)
+	// The certificate a renewal replaced no longer works.
+	if _, err := (&Runner{Control: srv.URL, TLS: cfg, Wait: 1}).Once(ctx); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("replaced certificate polled: %v", err)
+	}
+	if _, err := (&Runner{Control: srv.URL, TLS: next, Wait: 1}).Once(ctx); err != nil {
+		t.Fatalf("renewed certificate: %v", err)
+	}
+	ctl.Mem.Revoke(nl.Subject.CommonName)
 	r := &Runner{Control: srv.URL, TLS: next, Wait: 1}
 	if _, err := r.Once(ctx); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("revoked runner polled: %v", err)
@@ -205,4 +239,70 @@ func TestRenewAndRevoke(t *testing.T) {
 		t.Fatal("revoked runner renewed")
 	}
 	t.Logf("renewed %s to serial ...%x; after revocation: poll 401, renew refused", nl.Subject.CommonName, nl.SerialNumber.Bytes()[12:])
+}
+
+// TestP384CA: the endpoint works with a classical P-384 CA too; runners
+// still bring ML-DSA-65 keys.
+func TestP384CA(t *testing.T) {
+	caCert, caKey, srvCert := caP384(t)
+	ctl := NewControl(caCert, caKey)
+	srv := httptest.NewUnstartedServer(ctl.Handler())
+	srv.TLS = ctl.ServerTLS(srvCert)
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	cfg, err := Enrol(context.Background(), srv.URL, ctl.NewToken("t-acme"), roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := cfg.Certificates[0].Leaf; l.PublicKeyAlgorithm != x509.MLDSA || l.SignatureAlgorithm != x509.ECDSAWithSHA384 {
+		t.Fatalf("%v key, %v signature", l.PublicKeyAlgorithm, l.SignatureAlgorithm)
+	}
+}
+
+// TestHello: a runner reports its version and allow-list; the endpoint
+// keeps what it said.
+func TestHello(t *testing.T) {
+	caCert, caKey, srvCert := ca(t)
+	ctl := NewControl(caCert, caKey)
+	srv := httptest.NewUnstartedServer(ctl.Handler())
+	srv.TLS = ctl.ServerTLS(srvCert)
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	cfg, err := Enrol(context.Background(), srv.URL, ctl.NewToken("t-acme"), roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{Control: srv.URL, TLS: cfg, Allow: Allow{Logs: []string{"/var/log/nginx/*"}}}
+	if err := r.SayHello(context.Background(), "1.5.0"); err != nil {
+		t.Fatal(err)
+	}
+	if h := ctl.Mem.HelloOf(cfg.Certificates[0].Leaf.Subject.CommonName); h.Version != "1.5.0" || h.Allow.Logs[0] != "/var/log/nginx/*" {
+		t.Fatalf("%+v", h)
+	}
+}
+
+// TestPinnedJob: a job meant for one runner is not given to another of the
+// same tenant.
+func TestPinnedJob(t *testing.T) {
+	caCert, caKey, srvCert := ca(t)
+	ctl := NewControl(caCert, caKey)
+	srv := httptest.NewUnstartedServer(ctl.Handler())
+	srv.TLS = ctl.ServerTLS(srvCert)
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	a, _ := Enrol(context.Background(), srv.URL, ctl.NewToken("t-acme"), roots)
+	b, _ := Enrol(context.Background(), srv.URL, ctl.NewToken("t-acme"), roots)
+	ctl.Enqueue("t-acme", Job{ID: "p1", Kind: "nope", Runner: a.Certificates[0].Leaf.Subject.CommonName})
+	if ran, _ := (&Runner{Control: srv.URL, TLS: b, Wait: 1}).Once(context.Background()); ran {
+		t.Fatal("another runner took a pinned job")
+	}
+	if ran, _ := (&Runner{Control: srv.URL, TLS: a, Wait: 1}).Once(context.Background()); !ran {
+		t.Fatal("the pinned runner did not get its job")
+	}
 }

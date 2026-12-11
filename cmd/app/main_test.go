@@ -38,4 +38,12 @@ func TestLoad(t *testing.T) {
 	if _, err := Load("both", func(string) string { return "" }); err == nil {
 		t.Fatal("unknown mode")
 	}
+	rc := map[string]string{"DATABASE_URL": "x", "AWS_REGION": "us-east-1", "RUNNER_CA_KMS_KEY": "alias/runner-ca"}
+	if _, err := Load("runner-control", func(k string) string { return rc[k] }); err == nil || !strings.Contains(err.Error(), "RUNNER_DOMAIN") {
+		t.Fatalf("runner control without its domain: %v", err)
+	}
+	rc["RUNNER_DOMAIN"] = "runner.example.com"
+	if c, err := Load("runner-control", func(k string) string { return rc[k] }); err != nil || c.RunnerListen != ":8443" {
+		t.Fatal(c, err)
+	}
 }

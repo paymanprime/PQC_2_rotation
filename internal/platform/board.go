@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"html/template"
@@ -36,6 +37,9 @@ type Board struct {
 	BaseURL  string // https://app.example.com
 	Lifetime time.Duration
 	Now      func() time.Time
+	// RunnerURL is the runner endpoint (https://runner.example.com),
+	// shown in the instructions for installing a runner.
+	RunnerURL string
 }
 
 type session struct {
@@ -125,6 +129,10 @@ func (b *Board) Routes(webhookSecrets [][]byte) http.Handler {
 	mux.HandleFunc("GET /t/{tenant}/aws/{id}", b.awsConnection)
 	mux.HandleFunc("POST /t/{tenant}/aws/{id}/scan", b.scanAWS)
 	mux.HandleFunc("POST /t/{tenant}/aws/{id}/remove", b.removeAWS)
+	mux.HandleFunc("GET /t/{tenant}/runners", b.runners)
+	mux.HandleFunc("POST /t/{tenant}/runners/token", b.runnerToken)
+	mux.HandleFunc("POST /t/{tenant}/runners/{id}/revoke", b.revokeRunner)
+	mux.HandleFunc("GET /runner-ca.pem", b.runnerCA)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return headers(mux)
 }
@@ -297,6 +305,7 @@ label{display:block;font-weight:600;margin:.4rem 0 .25rem}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1rem;margin:0}dt{color:var(--muted)}dd{margin:0}
 </style>
 <header><div class="bar"><span class="brand">Rotation Autopilot{{with .Name}}<small>{{.}}</small>{{end}}</span>
+{{with .Tenant}}<a class="small" href="/t/{{.}}/">Queue</a><a class="small" href="/t/{{.}}/rollouts">Rollouts</a><a class="small" href="/t/{{.}}/runners">Runners</a>{{end}}
 {{range .Others}}<a class="small" href="/t/{{.ID}}/">Switch to {{.Name}}</a>{{end}}
 {{if .Login}}<span class="who">Signed in as {{.Login}}</span>
 <form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet">Sign out</button></form>{{end}}
@@ -374,6 +383,37 @@ The first scan runs once the role exists, then once a day.</p>
 <p><form class="inline" method="post" action="/t/{{$.Tenant}}/aws/{{.C.ID}}/scan"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>Scan now</button></form>
 <form class="inline" method="post" action="/t/{{$.Tenant}}/aws/{{.C.ID}}/remove"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Stop scanning this account</button></form></p>{{end}}`)
 
+var runnersPage = pageTemplate(`{{with .Content}}<h1>Runners</h1>
+<p class="muted">A runner is a small agent you install in your network. It connects out to us, never the other way; it probes the
+endpoints and reads the logs your allow-list names, and nothing else; it sends back counts, never log lines.</p>
+{{if .Runners}}<table><tr><th>Runner</th><th>Version</th><th>May probe</th><th>May read</th><th>Last seen</th><th>Certificate until</th><th></th></tr>
+{{range .Runners}}<tr><td><code>{{.ID}}</code><div class="muted small">enrolled {{.EnrolledAt.UTC.Format "2 Jan 2006"}}</div></td><td>{{.Version}}</td>
+<td class="small">{{range .Probe}}<code>{{.}}</code> {{else}}<span class="muted">nothing</span>{{end}}</td>
+<td class="small">{{range .Logs}}<code>{{.}}</code> {{else}}<span class="muted">nothing</span>{{end}}</td>
+<td class="small">{{if .LastSeen}}{{.LastSeen.UTC.Format "2 Jan 15:04"}} UTC{{else}}<span class="muted">never</span>{{end}}</td>
+<td class="small">{{if .NotAfter}}{{.NotAfter.UTC.Format "2 Jan 2006"}}{{end}}</td>
+<td>{{if .RevokedAt}}<span class="b bad">revoked</span>{{else}}<form class="inline" method="post" action="runners/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Revoke</button></form>{{end}}</td></tr>{{end}}</table>
+{{else}}<div class="card muted">No runner enrolled.</div>{{end}}
+<div class="card"><form method="post" action="runners/token"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<p><button>Create an enrolment token</button></p><p class="muted small">A token enrols one runner, once, within a day. It is shown once.
+The runner then holds a certificate for this organisation, which it renews itself and which you can revoke here.</p></form></div>
+<p class="small">The runner CA certificate: <a href="/runner-ca.pem">runner-ca.pem</a>.</p>{{end}}`)
+
+var tokenPage = pageTemplate(`{{with .Content}}<p><a href="/t/{{$.Tenant}}/runners">← Runners</a></p><h1>Enrolment token</h1>
+<div class="card"><p>Valid until {{.Expires.UTC.Format "2 Jan 2006 15:04"}} UTC, for one runner. It is not shown again.</p>
+<pre>{{.Token}}</pre></div>
+<h2>Install the runner with Helm</h2>
+<pre>curl -fsS {{.BaseURL}}/runner-ca.pem -o runner-ca.pem
+kubectl create secret generic autopilot-enrolment --from-literal=token='{{.Token}}'
+helm install autopilot-runner deploy/helm/autopilot-runner \
+  --set controlPlane.url={{.RunnerURL}} \
+  --set-file controlPlane.caPEM=runner-ca.pem \
+  --set 'allow.probe={*.internal.example.com:443}' \
+  --set 'allow.logs={/var/log/nginx/access.log,/var/log/nginx/error.log}'
+kubectl delete secret autopilot-enrolment   # once the runner shows on the Runners page</pre>
+<p class="muted small">Pin the image to the digest of a signed release and check both signatures first (see the release notes). The
+allow-list is yours: we cannot change it, and the runner refuses any job outside it.</p>{{end}}`)
+
 var errorPage = pageTemplate(`<div class="card err">{{.Content}}</div><p><a href="./">Back</a></p>`)
 
 type row struct {
@@ -394,6 +434,70 @@ func where(f store.Finding) string {
 		return "AWS " + a.Region + " " + a.Subject + " " + a.ARN
 	}
 	return l.Repo + "/" + l.File + ":" + strconv.Itoa(l.Line) + " " + l.Subject
+}
+
+type runnerRow struct {
+	store.Runner
+	Probe, Logs []string
+}
+
+func (b *Board) runners(w http.ResponseWriter, r *http.Request) {
+	s, t, ok := b.tenant(w, r)
+	if !ok {
+		return
+	}
+	rs, err := b.P.DB.Runners(r.Context(), t)
+	if err != nil {
+		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var rows []runnerRow
+	for _, x := range rs {
+		var a struct{ Probe, Logs []string }
+		json.Unmarshal(x.Allow, &a)
+		rows = append(rows, runnerRow{x, a.Probe, a.Logs})
+	}
+	pg := b.page(s, t, "Runners")
+	pg.Content = map[string]any{"Runners": rows}
+	render(w, http.StatusOK, runnersPage, pg)
+}
+
+func (b *Board) runnerToken(w http.ResponseWriter, r *http.Request) {
+	s, t, ok := b.form(w, r)
+	if !ok {
+		return
+	}
+	tok, exp, err := b.P.DB.NewEnrolmentToken(r.Context(), t, 24*time.Hour)
+	if err != nil {
+		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	pg := b.page(s, t, "Enrolment token")
+	pg.Content = map[string]any{"Token": tok, "Expires": exp, "RunnerURL": b.RunnerURL, "BaseURL": b.BaseURL}
+	render(w, http.StatusOK, tokenPage, pg)
+}
+
+func (b *Board) revokeRunner(w http.ResponseWriter, r *http.Request) {
+	_, t, ok := b.form(w, r)
+	if !ok {
+		return
+	}
+	if err := b.P.DB.RevokeRunner(r.Context(), t, r.PathValue("id"), b.now()); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, "/t/"+t+"/runners", http.StatusSeeOther)
+}
+
+// runnerCA serves the runner CA certificate: public, and what runners pin.
+func (b *Board) runnerCA(w http.ResponseWriter, r *http.Request) {
+	_, der, err := b.P.DB.RunnerCA(r.Context())
+	if err != nil || der == nil {
+		http.Error(w, "the runner CA is not set up yet", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	pem.Encode(w, &pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
 // form checks the CSRF token of a POST in a tenant and parses it.

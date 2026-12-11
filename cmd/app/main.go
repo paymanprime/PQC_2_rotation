@@ -55,6 +55,10 @@ type Config struct {
 	Bucket         string
 	APIVersion     string // GITHUB_API_VERSION; ghapp.DefaultAPIVersion when empty
 	Probe          bool   // PROBE_AFTER_MERGE: re-check endpoints after merge (default on)
+	RunnerCAKey    string // RUNNER_CA_KMS_KEY: the runner CA's key (ML_DSA_65, or ECC_NIST_P384)
+	RunnerDomain   string // RUNNER_DOMAIN: the name runners connect to
+	RunnerListen   string // RUNNER_LISTEN: ":8443"
+	RunnerURL      string // RUNNER_URL: shown on the board, https://runner.example.com
 }
 
 func list(s string) []string {
@@ -73,7 +77,11 @@ func Load(mode string, get func(string) string) (Config, error) {
 		AppID: get("GITHUB_APP_ID"), KMSKey: get("GITHUB_APP_KMS_KEY"), Region: get("AWS_REGION"), Scanner: get("SCANNER_ROLE_ARN"),
 		Cluster: get("SCAN_CLUSTER"), TaskDefinition: get("SCAN_TASK_DEFINITION"), Subnets: list(get("SCAN_SUBNETS")),
 		SecurityGroups: list(get("SCAN_SECURITY_GROUPS")), Bucket: get("SCAN_BUCKET"), APIVersion: get("GITHUB_API_VERSION"),
-		Probe: get("PROBE_AFTER_MERGE") != "0" && get("PROBE_AFTER_MERGE") != "false"}
+		Probe:       get("PROBE_AFTER_MERGE") != "0" && get("PROBE_AFTER_MERGE") != "false",
+		RunnerCAKey: get("RUNNER_CA_KMS_KEY"), RunnerDomain: get("RUNNER_DOMAIN"), RunnerListen: get("RUNNER_LISTEN"), RunnerURL: get("RUNNER_URL")}
+	if c.RunnerListen == "" {
+		c.RunnerListen = ":8443"
+	}
 	if c.APIVersion != "" && !apiVersion.MatchString(c.APIVersion) {
 		return c, fmt.Errorf("GITHUB_API_VERSION %q is not a date like 2026-03-10", c.APIVersion)
 	}
@@ -94,8 +102,11 @@ func Load(mode string, get func(string) string) (Config, error) {
 		if len(c.Subnets) == 0 || len(c.SecurityGroups) == 0 {
 			return c, errors.New("SCAN_SUBNETS and SCAN_SECURITY_GROUPS are required")
 		}
+	case "runner-control":
+		// The runner endpoint: database and the CA key, nothing of GitHub's.
+		need["AWS_REGION"], need["RUNNER_CA_KMS_KEY"], need["RUNNER_DOMAIN"] = c.Region, c.RunnerCAKey, c.RunnerDomain
 	default:
-		return c, fmt.Errorf("unknown mode %q: use web or worker", mode)
+		return c, fmt.Errorf("unknown mode %q: use web, worker or runner-control", mode)
 	}
 	for k, v := range need {
 		if v == "" {
@@ -134,7 +145,7 @@ func main() {
 	}
 	p := &platform.Platform{DB: &store.DB{SQL: db}, Log: log, Margin: 7 * 24 * time.Hour, Archive: 256 << 20, Scanner: c.Scanner, Labs: labs}
 	if mode == "web" {
-		b := &platform.Board{P: p, Key: []byte(c.SessionKey), BaseURL: c.BaseURL, Lifetime: 8 * time.Hour,
+		b := &platform.Board{P: p, Key: []byte(c.SessionKey), BaseURL: c.BaseURL, Lifetime: 8 * time.Hour, RunnerURL: c.RunnerURL,
 			OAuth: ghapp.OAuth{ClientID: c.OAuthID, ClientSecret: c.OAuthSecret, WebBase: "https://github.com", APIBase: "https://api.github.com",
 				APIVersion: c.APIVersion, HTTP: &http.Client{Timeout: 10 * time.Second}}}
 		var secrets [][]byte
@@ -162,6 +173,13 @@ func main() {
 	}
 	hc := &http.Client{Timeout: 60 * time.Second}
 	aws := &awsconn.Client{Provider: creds.Get, HTTP: hc, Endpoint: awsconn.DefaultEndpoint}
+	if mode == "runner-control" {
+		if err := runnerControl(ctx, c, p.DB, aws, log); err != nil {
+			log.Error("runner control", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	p.AWS = aws
 	p.Broker = &ghapp.Broker{AppID: c.AppID, Signer: awsconn.KMSSigner{C: aws, Region: c.Region, KeyID: c.KMSKey},
 		Base: "https://api.github.com", APIVersion: c.APIVersion, HTTP: &http.Client{Timeout: 60 * time.Second}}

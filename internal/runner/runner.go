@@ -4,8 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -35,6 +34,7 @@ type Job struct {
 	Format    string `json:"format,omitempty"` // nginx log_format
 	MaxBytes  int64  `json:"max_bytes,omitempty"`
 	ServerSNI string `json:"sni,omitempty"`
+	Runner    string `json:"runner,omitempty"` // only this runner may take the job: a log is on one host
 }
 
 type Result struct {
@@ -58,8 +58,9 @@ type Runner struct {
 }
 
 // ChannelTLS is the configuration both ends use: TLS 1.3 only, the hybrid
-// group first. With Go 1.27 the certificates are ML-DSA-65; the code takes
-// whatever key the internal CA issues.
+// group first. The runner's key is ML-DSA-65; the endpoint's certificate
+// and the CA are whatever the control plane runs with (ML-DSA-65 in
+// production, from KMS).
 func ChannelTLS(roots *x509.CertPool) *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}}
 }
@@ -87,8 +88,12 @@ func NeedsRenewal(cfg *tls.Config, now time.Time) bool {
 	return l.NotAfter.Sub(now) < l.NotAfter.Sub(l.NotBefore)/3
 }
 
+// KeyType is the runner's key: ML-DSA-65, the post-quantum signature of
+// FIPS 204, which crypto/x509 and crypto/tls support from Go 1.27.
+var KeyType = mldsa.MLDSA65()
+
 func request(ctx context.Context, url, token string, cfg *tls.Config) (*tls.Config, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	key, err := mldsa.GenerateKey(KeyType)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +126,24 @@ func request(ctx context.Context, url, token string, cfg *tls.Config) (*tls.Conf
 	out := cfg.Clone()
 	out.Certificates = []tls.Certificate{{Certificate: [][]byte{blk.Bytes}, PrivateKey: key, Leaf: leaf}}
 	return out, nil
+}
+
+// SayHello tells the control plane which version this is and what its
+// allow-list permits, so that the board can show it and the platform asks
+// only for jobs it may run. The list is still enforced here, on every job.
+func (r *Runner) SayHello(ctx context.Context, version string) error {
+	b, _ := json.Marshal(Hello{Version: version, Allow: r.Allow})
+	req, _ := http.NewRequestWithContext(ctx, "POST", r.Control+"/runner/v1/hello", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := r.client().Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("hello: %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // SetTLS switches to a renewed certificate for the next request.

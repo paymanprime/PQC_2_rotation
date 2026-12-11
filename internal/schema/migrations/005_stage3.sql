@@ -18,11 +18,30 @@ CREATE TABLE enrolment_token (
 CREATE TABLE runner (
   tenant_id   uuid NOT NULL REFERENCES tenant (id),
   id          text PRIMARY KEY,                 -- the certificate's common name
-  cert_serial text NOT NULL UNIQUE,
+  cert_serial text NOT NULL UNIQUE,             -- the current certificate; a renewal replaces it
+  not_after   timestamptz,
   allow_list  jsonb NOT NULL DEFAULT '{}',      -- as the runner reports it; enforced on the runner
+  version     text,
   enrolled_at timestamptz NOT NULL DEFAULT now(),
   last_seen   timestamptz,
   revoked_at  timestamptz
+);
+
+-- Jobs for runners use the job table: the runner endpoint claims them for
+-- the certificate's tenant (and runner, when a job names one) and stores
+-- the result, which the worker reads.
+ALTER TABLE job ADD COLUMN runner_id text;
+ALTER TABLE job ADD COLUMN result jsonb;
+CREATE INDEX job_runner_ready ON job (tenant_id, run_after) WHERE kind = 'runner.job' AND done_at IS NULL;
+
+-- The runner CA's certificate, self-signed once with the KMS key by the
+-- first runner-control task to start, and published to customers. Not
+-- tenant data.
+CREATE TABLE runner_ca (
+  id         smallint PRIMARY KEY CHECK (id = 1),
+  key_id     text NOT NULL,
+  cert       bytea NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- One row per canary decision, with the counts behind it.
