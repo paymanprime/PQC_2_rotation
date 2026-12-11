@@ -54,8 +54,8 @@ type Server struct {
 	// served path-style to the assumed role: /<bucket>/<key>, and
 	// /<bucket>?list-type=2 for listings.
 	Buckets map[string]map[string][]byte
-	tasks     map[string]*fakeTask
-	token     map[string]string
+	tasks   map[string]*fakeTask
+	token   map[string]string
 }
 
 type fakeTask struct {
