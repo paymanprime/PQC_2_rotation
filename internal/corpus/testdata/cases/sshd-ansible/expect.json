@@ -1,0 +1,1 @@
+{"findings":[{"client":"sshd","file":"roles/ssh/templates/sshd_config.j2","status":"assisted"}]}

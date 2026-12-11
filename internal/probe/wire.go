@@ -271,3 +271,11 @@ func (c *clientCounter) feed(p []byte) {
 		}
 	}
 }
+
+// SniffServer parses the plaintext start of a server's handshake bytes as
+// recorded on the wire (used by the lab's recorder).
+func SniffServer(b []byte) ServerFlight {
+	var w serverSniffer
+	w.feed(b)
+	return w.f
+}

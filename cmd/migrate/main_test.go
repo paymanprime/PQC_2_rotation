@@ -27,7 +27,7 @@ func TestCommands(t *testing.T) {
 	if out := do(0); !strings.Contains(out, "no pending migrations") || !strings.Contains(out, "role "+role) {
 		t.Fatalf("apply:\n%s", out)
 	}
-	if out := do(0, "status"); strings.Count(out, "applied") != 2 {
+	if out := do(0, "status"); strings.Count(out, "applied") != 3 {
 		t.Fatalf("status:\n%s", out)
 	}
 	do(0, "optout", "add", "example.net", "owner", "asked", "on", "20", "Jan")

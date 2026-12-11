@@ -1,0 +1,44 @@
+{
+ "generator": "botocore 1.44.22 S3SigV4QueryAuth",
+ "cases": [
+  {
+   "name": "s3-presign-get",
+   "method": "GET",
+   "bucket": "autopilot-scan-prod",
+   "key": "t/7f3c2a/job-41/archive.tar.gz",
+   "region": "us-east-1",
+   "expires": 900,
+   "access_key": "ASIAWORKEREXAMPLE",
+   "secret_key": "workerSecretKeyExample/abc+def",
+   "token": "IQoJb3JpZ2luX2VjEJr//////////wEaCXVzLWVhc3QtMSJHMEUCIQ+token=",
+   "amz_date": "20261210T153040Z",
+   "url": "https://autopilot-scan-prod.s3.us-east-1.amazonaws.com/t/7f3c2a/job-41/archive.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAWORKEREXAMPLE%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T153040Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEJr%2F%2F%2F%2F%2F%2F%2F%2F%2F%2FwEaCXVzLWVhc3QtMSJHMEUCIQ%2Btoken%3D&X-Amz-Signature=9368cf648032f31bb4e4966f60f479ee7b6cb341af29f7dd24cc1ca8a51c55d2"
+  },
+  {
+   "name": "s3-presign-put",
+   "method": "PUT",
+   "bucket": "autopilot-scan-prod",
+   "key": "t/7f3c2a/job-41/result.json",
+   "region": "us-east-1",
+   "expires": 900,
+   "access_key": "ASIAWORKEREXAMPLE",
+   "secret_key": "workerSecretKeyExample/abc+def",
+   "token": "IQoJb3JpZ2luX2VjEJr//////////wEaCXVzLWVhc3QtMSJHMEUCIQ+token=",
+   "amz_date": "20261210T153040Z",
+   "url": "https://autopilot-scan-prod.s3.us-east-1.amazonaws.com/t/7f3c2a/job-41/result.json?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAWORKEREXAMPLE%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T153040Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEJr%2F%2F%2F%2F%2F%2F%2F%2F%2F%2FwEaCXVzLWVhc3QtMSJHMEUCIQ%2Btoken%3D&X-Amz-Signature=f65f3830d7364ef20dc599ed21a033345d2c3a15e9880ba97f630b7dcc40698d"
+  },
+  {
+   "name": "s3-presign-get-odd-key",
+   "method": "GET",
+   "bucket": "autopilot-scan-prod",
+   "key": "t/7f3c2a/a b+c~(1).json",
+   "region": "us-east-1",
+   "expires": 900,
+   "access_key": "ASIAWORKEREXAMPLE",
+   "secret_key": "workerSecretKeyExample/abc+def",
+   "token": "IQoJb3JpZ2luX2VjEJr//////////wEaCXVzLWVhc3QtMSJHMEUCIQ+token=",
+   "amz_date": "20261210T153040Z",
+   "url": "https://autopilot-scan-prod.s3.us-east-1.amazonaws.com/t/7f3c2a/a%20b%2Bc~%281%29.json?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAWORKEREXAMPLE%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T153040Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEJr%2F%2F%2F%2F%2F%2F%2F%2F%2F%2FwEaCXVzLWVhc3QtMSJHMEUCIQ%2Btoken%3D&X-Amz-Signature=eccf07e9ce11adb9ab31d698b029a2b7dfd30d15b38004c2a60217a68b535f68"
+  }
+ ]
+}

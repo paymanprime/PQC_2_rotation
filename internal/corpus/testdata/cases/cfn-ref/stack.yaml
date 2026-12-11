@@ -1,0 +1,17 @@
+Parameters:
+  Policy:
+    Type: String
+    Default: ELBSecurityPolicy-TLS13-1-2-2021-06
+Resources:
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: !Ref Policy
+      Certificates:
+        - CertificateArn: !Ref Cert
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TG

@@ -1,0 +1,1 @@
+{"findings":[{"client":"ingress-nginx","file":"k8s/ingress-nginx.yaml","status":"assisted"}]}

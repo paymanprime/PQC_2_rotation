@@ -1,0 +1,264 @@
+package platform
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/paymanprime/rotation_pqc/internal/ghapp"
+	"github.com/paymanprime/rotation_pqc/internal/redact"
+	"github.com/paymanprime/rotation_pqc/internal/scanjob"
+	"github.com/paymanprime/rotation_pqc/internal/store"
+)
+
+// RunOnce claims and runs one job of the given kinds; false if none.
+func (p *Platform) RunOnce(ctx context.Context, kinds []string) (bool, error) {
+	j, err := p.DB.Claim(ctx, kinds, 15*time.Minute)
+	if err != nil || j == nil {
+		return false, err
+	}
+	switch j.Kind {
+	case "scan.repo":
+		err = p.scanRepo(ctx, j)
+	case "pr.open":
+		err = p.openPR(ctx, j)
+	case "scan.cloud":
+		err = p.scanCloud(ctx, j)
+	default:
+		err = fmt.Errorf("no handler for %s", j.Kind)
+	}
+	if err != nil {
+		if p.Log != nil {
+			p.Log.Warn("job failed", "id", j.ID, "kind", j.Kind, "err", err)
+		}
+		return true, p.DB.Retry(ctx, j, err)
+	}
+	return true, p.DB.Done(ctx, j.ID)
+}
+
+func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
+	var sp scanPayload
+	if err := json.Unmarshal(j.Payload, &sp); err != nil {
+		return err
+	}
+	c := p.Broker.Client(ghapp.ScanScope(sp.Installation, sp.Repo))
+	ref := sp.Ref
+	if ref == "HEAD" {
+		var meta struct {
+			DefaultBranch string `json:"default_branch"`
+		}
+		if err := c.Do(ctx, http.MethodGet, "/repos/"+sp.Owner+"/"+sp.Repo, nil, &meta); err != nil {
+			return err
+		}
+		var r struct {
+			Object struct{ SHA string } `json:"object"`
+		}
+		if err := c.Do(ctx, http.MethodGet, "/repos/"+sp.Owner+"/"+sp.Repo+"/git/ref/heads/"+meta.DefaultBranch, nil, &r); err != nil {
+			return err
+		}
+		ref = r.Object.SHA
+	}
+	// The worker holds the token and moves bytes; it never unpacks them.
+	rc, err := c.GetRaw(ctx, "/repos/"+sp.Owner+"/"+sp.Repo+"/tarball/"+ref, p.Archive+1)
+	if err != nil {
+		return err
+	}
+	archive, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		return err
+	}
+	if int64(len(archive)) > p.Archive {
+		return fmt.Errorf("archive larger than %d bytes", p.Archive)
+	}
+	res, err := p.Sandbox.Scan(ctx, archive, scanjob.Input{Now: p.now(), Margin: p.Margin})
+	if err != nil {
+		return err
+	}
+	var fs []store.Finding
+	byFID := map[string]scanjob.Finding{}
+	for _, f := range res.Findings {
+		byFID[f.FID] = f
+		loc, _ := json.Marshal(map[string]any{"repo": sp.Owner + "/" + sp.Repo, "file": f.File, "line": f.Line, "subject": f.Subject})
+		det, _ := json.Marshal(map[string]string{"reason": f.Reason, "check": f.Check})
+		fs = append(fs, store.Finding{FID: f.FID, Surface: f.Surface, Rule: orDash(f.Rule), Client: f.Client, Location: loc,
+			Current: f.Current, Target: f.Target, Status: f.Status, Due: f.Due, Detail: det})
+	}
+	if err := p.DB.SaveScan(ctx, j.Tenant, sp.RepoID, ref, fs, p.now()); err != nil {
+		return err
+	}
+	queue, err := p.DB.Queue(ctx, j.Tenant)
+	if err != nil {
+		return err
+	}
+	ids := map[string]string{}
+	for _, f := range queue {
+		ids[f.FID] = f.ID
+	}
+	for _, c := range res.Changes {
+		fid, ok := ids[c.FID]
+		if !ok {
+			continue
+		}
+		status := "verified"
+		if !c.Pass {
+			status = "failed"
+		}
+		results, _ := json.Marshal(c.Results)
+		type fileMeta struct {
+			Path, BeforeSHA256, AfterSHA256 string
+		}
+		var metas []fileMeta
+		var diff strings.Builder
+		for _, f := range c.Files {
+			metas = append(metas, fileMeta{f.Path, f.BeforeSHA256, f.AfterSHA256})
+			diff.WriteString(f.Diff)
+		}
+		files, _ := json.Marshal(metas)
+		id, err := p.DB.SaveChange(ctx, j.Tenant, store.Change{FindingID: fid, Template: c.Template, Branch: "autopilot/" + c.FID,
+			Status: status, Results: results, Diff: diff.String(), Files: files})
+		if err != nil {
+			return err
+		}
+		body, _ := json.Marshal(struct {
+			Repo     scanPayload
+			Files    []scanjob.File
+			Commands []string
+			Notes    []string
+			Finding  scanjob.Finding
+		}{sp, c.Files, c.Commands, c.Notes, byFID[c.FID]})
+		if err := p.Blobs.Put(ctx, j.Tenant+"/"+id, body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// RequestPR is what the board calls when a person asks for a pull request.
+func (p *Platform) RequestPR(ctx context.Context, tenant, change string) error {
+	c, err := p.DB.ChangeByID(ctx, tenant, change)
+	if err != nil {
+		return err
+	}
+	if c.Status != "verified" && c.Status != "open" {
+		return fmt.Errorf("change is %s", c.Status)
+	}
+	_, err = p.DB.Enqueue(ctx, tenant, "pr.open", change, map[string]string{"change": change})
+	return err
+}
+
+func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
+	var pl struct{ Change string }
+	json.Unmarshal(j.Payload, &pl)
+	c, err := p.DB.ChangeByID(ctx, j.Tenant, pl.Change)
+	if err != nil {
+		return err
+	}
+	raw, err := p.Blobs.Get(ctx, j.Tenant+"/"+c.ID)
+	if err != nil {
+		return err
+	}
+	var b struct {
+		Repo     scanPayload
+		Files    []scanjob.File
+		Commands []string
+		Notes    []string
+		Finding  scanjob.Finding
+	}
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return err
+	}
+	req := ghapp.ChangeRequest{Owner: b.Repo.Owner, Repo: b.Repo.Repo, Branch: c.Branch, PriorCommit: c.CommitSHA,
+		Title: Title(b.Finding), Body: Body(b.Finding, c, b.Commands, b.Notes), CommitMessage: "autopilot: " + Title(b.Finding)}
+	for _, f := range b.Files {
+		req.Files = append(req.Files, ghapp.FileChange{Path: f.Path, BeforeSHA256: f.BeforeSHA256, After: f.After})
+	}
+	var results []struct {
+		Property string
+		Pass     bool
+		Detail   string
+	}
+	json.Unmarshal(c.Results, &results)
+	check := &ghapp.CheckRun{Name: "Rotation Autopilot verification", Conclusion: "success", Title: "Offline checks pass"}
+	var lines []string
+	for _, r := range results {
+		mark := "pass"
+		if !r.Pass {
+			mark, check.Conclusion, check.Title = "FAIL", "failure", "An offline check failed"
+		}
+		lines = append(lines, fmt.Sprintf("- %s %s: %s", mark, r.Property, r.Detail))
+	}
+	check.Summary = strings.Join(lines, "\n")
+	req.Check = check
+	o, err := ghapp.OpenChange(ctx, p.Broker.Client(ghapp.ChangeScope(b.Repo.Installation, b.Repo.Repo)), req)
+	switch {
+	case errors.Is(err, ghapp.ErrStale):
+		// Not retryable: the next scan plans the change again from the new files.
+		return p.DB.ChangeStatus(ctx, j.Tenant, c.ID, "stale")
+	case errors.Is(err, ghapp.ErrHuman), errors.Is(err, ghapp.ErrWorkflow):
+		return p.DB.ChangeStatus(ctx, j.Tenant, c.ID, "blocked")
+	case err != nil:
+		return err
+	}
+	return p.DB.ChangeOpened(ctx, j.Tenant, c.ID, o.CommitSHA, o.PR)
+}
+
+// Title and Body compose the pull request. The body says why, what changes,
+// what was checked and what was not, and what to run after merging.
+func Title(f scanjob.Finding) string {
+	switch f.Surface {
+	case "cert":
+		return fmt.Sprintf("Use %s keys for %s (Chrome P-256 CA deadline)", f.Target, f.Subject)
+	case "ssh":
+		return "Offer post-quantum SSH key exchange first: " + f.Subject
+	}
+	return "Offer hybrid post-quantum TLS key exchange: " + f.Subject
+}
+
+func Body(f scanjob.Finding, c store.Change, commands, notes []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Why.** %s.", sentence(f.Reason))
+	if f.Due != nil {
+		fmt.Fprintf(&b, " Due by %s.", f.Due.UTC().Format("2 January 2006"))
+	}
+	fmt.Fprintf(&b, "\n\n**What changes.** `%s:%d` %s -> %s.\n\n**Checked.**\n", f.File, f.Line, f.Current, f.Target)
+	var rs []struct {
+		Property string
+		Pass     bool
+		Detail   string
+	}
+	json.Unmarshal(c.Results, &rs)
+	for _, r := range rs {
+		fmt.Fprintf(&b, "- %s: %s\n", r.Property, r.Detail)
+	}
+	b.WriteString("\n**Not checked.** Your own build and pipeline. Review the diff and your CI before merging.\n")
+	if len(commands) > 0 {
+		b.WriteString("\n**After merging and deploying, run:**\n```\n" + strings.Join(commands, "\n") + "\n```\n")
+	}
+	for _, n := range notes {
+		b.WriteString("\nNote: " + strings.TrimSuffix(n, ".") + ".\n")
+	}
+	b.WriteString("\nRollback: revert this pull request. The platform re-checks the endpoint after merge and closes the evidence record.\n")
+	out, _ := redact.String(b.String())
+	return out
+}
+
+// sentence capitalises the first letter of a collector's reason.
+func sentence(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}

@@ -1,0 +1,348 @@
+// Package scanjob is what runs inside the scan sandbox: one repository
+// archive in, findings and verified changes out. The sandbox has no
+// credentials and no route to the internet; it receives the archive and
+// returns its result through short-lived storage links. File contents leave
+// it only as the new content of files it proposes to change, which go into
+// the customer's own pull request; stored diffs are redacted.
+package scanjob
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/paymanprime/rotation_pqc/internal/catalogue"
+	"github.com/paymanprime/rotation_pqc/internal/collect"
+	"github.com/paymanprime/rotation_pqc/internal/fetch"
+	"github.com/paymanprime/rotation_pqc/internal/kex"
+	"github.com/paymanprime/rotation_pqc/internal/queue"
+	"github.com/paymanprime/rotation_pqc/internal/redact"
+	"github.com/paymanprime/rotation_pqc/internal/template"
+	"github.com/paymanprime/rotation_pqc/internal/verify"
+)
+
+// Input is what the platform knows about the build that runs the code,
+// from probes and earlier answers; zero values mean unknown.
+type Input struct {
+	Now     time.Time
+	Margin  time.Duration
+	OpenSSL kex.OpenSSLVersion
+	SSH     kex.SSHVersion
+	Limits  fetch.Limits
+}
+
+type Finding struct {
+	FID     string     `json:"fid"`
+	Surface string     `json:"surface"` // cert, tls, ssh
+	Rule    string     `json:"rule"`
+	Client  string     `json:"client"`
+	File    string     `json:"file"`
+	Line    int        `json:"line"`
+	Subject string     `json:"subject"`
+	Current string     `json:"current"`
+	Target  string     `json:"target,omitempty"`
+	Status  string     `json:"status"`
+	Due     *time.Time `json:"due,omitempty"`
+	Reason  string     `json:"reason,omitempty"`
+	Check   string     `json:"check,omitempty"`
+}
+
+type File struct {
+	Path         string `json:"path"`
+	BeforeSHA256 string `json:"before_sha256"`
+	AfterSHA256  string `json:"after_sha256"`
+	After        string `json:"after"` // new content, for the pull request only
+	Diff         string `json:"diff"`  // redacted
+}
+
+type Change struct {
+	FID      string          `json:"fid"`
+	Template string          `json:"template"`
+	Target   string          `json:"target"`
+	Files    []File          `json:"files"`
+	Commands []string        `json:"commands,omitempty"`
+	Notes    []string        `json:"notes,omitempty"`
+	Results  []verify.Result `json:"results"`
+	Pass     bool            `json:"pass"`
+}
+
+type Result struct {
+	Archive  fetch.Report `json:"archive"`
+	Findings []Finding    `json:"findings"`
+	Changes  []Change     `json:"changes"`
+	Problems []string     `json:"problems,omitempty"`
+}
+
+// MaxResultBytes bounds what a sandbox may return.
+const MaxResultBytes = 8 << 20
+
+func sum(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+
+func file(path, before, after string) File {
+	d, _ := redact.String(verify.Unified(path, before, after))
+	return File{Path: path, BeforeSHA256: sum(before), AfterSHA256: sum(after), After: after, Diff: d}
+}
+
+// Run extracts the archive and runs every collector, template and offline
+// check.
+func Run(archive io.Reader, in Input) (Result, error) {
+	var res Result
+	if in.Limits.MaxFiles == 0 {
+		in.Limits = fetch.Default
+	}
+	dir, err := os.MkdirTemp("", "scan-")
+	if err != nil {
+		return res, err
+	}
+	defer os.RemoveAll(dir)
+	res.Archive, err = fetch.Extract(archive, dir, in.Limits)
+	if err != nil {
+		return res, err
+	}
+	return res, scanDir(dir, in, &res)
+}
+
+// ScanDir runs every collector, template and offline check on an
+// unpacked tree (the corpus harness uses it directly).
+func ScanDir(dir string, in Input) (Result, error) {
+	var res Result
+	return res, scanDir(dir, in, &res)
+}
+
+func scanDir(dir string, in Input, res *Result) error {
+	if err := certs(dir, in, res); err != nil {
+		return err
+	}
+	keyExchange(dir, in, res)
+	return nil
+}
+
+func certs(dir string, in Input, res *Result) error {
+	scan, err := collect.Scan(dir)
+	if err != nil {
+		return err
+	}
+	res.Problems = append(res.Problems, scan.Skipped...)
+	items := queue.Build(catalogue.Seed(), scan.Findings, queue.Options{Now: in.Now, Margin: in.Margin})
+	var lab *verify.Lab
+	for _, it := range items {
+		f := it.Finding
+		out := Finding{FID: f.ID, Surface: "cert", Rule: "cert.chain." + it.Status, Client: f.Client, File: f.File, Line: f.Line,
+			Subject: f.Subject, Current: f.KeyType, Target: it.Target, Status: it.Status, Reason: it.Reason}
+		if !it.Due.IsZero() {
+			d := it.Due
+			out.Due = &d
+		}
+		res.Findings = append(res.Findings, out)
+		if it.Status != "renewal-will-fail" && it.Status != "affected" {
+			continue
+		}
+		ch, err := template.Make(dir, it)
+		if err != nil {
+			res.Problems = append(res.Problems, fmt.Sprintf("%s: %v", f.ID, err))
+			continue
+		}
+		if lab == nil {
+			if lab, err = verify.NewLab(); err != nil {
+				return err
+			}
+		}
+		name := strings.Split(f.Subject, ",")[0]
+		if !strings.Contains(name, ".") {
+			name = "lab.example.test"
+		}
+		results := []verify.Result{
+			verify.V1(dir, ch, f.Subject),
+			verify.V7(lab, catalogue.Seed(), f.CA, f.KeyType, ch.Target, name, catalogue.Chrome),
+			verify.V8(dir, ch, nil),
+		}
+		c := Change{FID: f.ID, Template: "cert/" + f.Client + "@" + ch.Template, Target: ch.Target, Commands: ch.Commands, Notes: ch.Notes, Results: results, Pass: true}
+		for _, fe := range ch.Files {
+			c.Files = append(c.Files, file(fe.Path, fe.Before, fe.After))
+		}
+		for _, r := range results {
+			c.Pass = c.Pass && r.Pass
+		}
+		res.Changes = append(res.Changes, c)
+	}
+	return nil
+}
+
+// keyExchange runs the kex collectors; for each change it checks V1 (the
+// collector, run again on the edited tree, no longer reports the finding)
+// and V8 (restoring the file gives back the same finding, byte for byte).
+func keyExchange(dir string, in Input, res *Result) {
+	type edit func(root string, f kex.Finding) (kex.Edit, error)
+	var all []kex.Finding
+	editors := map[string]edit{"nginx": kex.NginxEdit, "elb-terraform": kex.ELBTerraformEdit, "sshd": kex.SSHDEdit,
+		"go-mod": kex.GoModuleEdit, "go-source": kex.GoSourceEdit, "go-godebug": kex.GoSourceEdit, "go-env": kex.GoEnvEdit}
+	collectAll := func(root string) []kex.Finding {
+		var fs []kex.Finding
+		n, problems, _ := kex.Nginx(root, in.OpenSSL)
+		fs = append(fs, n...)
+		if root == dir {
+			res.Problems = append(res.Problems, problems...)
+		}
+		fs = append(fs, kex.SSHD(root, in.SSH)...)
+		filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if d.Name() == "vendor" || d.Name() == "testdata" || d.Name() == "node_modules" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, _ := filepath.Rel(root, p)
+			info, _ := d.Info()
+			if info == nil || info.Size() > 2<<20 {
+				return nil
+			}
+			b, _ := os.ReadFile(p)
+			src := string(b)
+			switch name := d.Name(); {
+			case strings.HasSuffix(name, ".tf"):
+				fs = append(fs, kex.ELBTerraform(rel, src)...)
+			case (strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") || strings.HasSuffix(name, ".json")) && strings.Contains(src, "AWS::ElasticLoadBalancingV2::Listener"):
+				fs = append(fs, kex.ELBCloudFormation(rel, src)...)
+			case name == "go.mod":
+				// Only the main module's go line sets a binary's GODEBUG
+				// defaults; a library's go.mod does not reach its users.
+				if !hasMainPackage(filepath.Dir(p)) {
+					return nil
+				}
+				dock, _ := os.ReadFile(filepath.Join(filepath.Dir(p), "Dockerfile"))
+				fs = append(fs, kex.GoModule(rel, src, kex.DockerGoVersion(string(dock)))...)
+			case strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go"):
+				fs = append(fs, kex.GoSource(rel, src)...)
+			case strings.HasPrefix(name, "Dockerfile") || strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml"):
+				fs = append(fs, kex.GoEnv(rel, src)...)
+				fs = append(fs, kex.IngressNginx(rel, src)...)
+			}
+			return nil
+		})
+		return fs
+	}
+	all = collectAll(dir)
+	for _, f := range all {
+		res.Findings = append(res.Findings, Finding{FID: f.ID, Surface: f.Surface, Rule: f.Rule, Client: f.Client, File: f.File, Line: f.Line,
+			Subject: f.Subject, Current: f.Current, Target: f.Target, Status: string(f.Status), Reason: f.Reason, Check: f.Check})
+		ed := editors[f.Client]
+		if f.Status != kex.Change || ed == nil {
+			continue
+		}
+		e, err := ed(dir, f)
+		if err != nil {
+			res.Problems = append(res.Problems, fmt.Sprintf("%s: %v", f.ID, err))
+			continue
+		}
+		c := Change{FID: f.ID, Template: "kex/" + f.Client + "@1", Target: f.Target, Files: []File{file(e.Path, e.Before, e.After)}, Pass: true}
+		c.Results = []verify.Result{kexV1(dir, f, e, collectAll), kexV8(dir, f, e, collectAll)}
+		for _, r := range c.Results {
+			c.Pass = c.Pass && r.Pass
+		}
+		res.Changes = append(res.Changes, c)
+	}
+}
+
+func withEdit(dir string, e kex.Edit, fn func(root string)) error {
+	p := filepath.Join(dir, e.Path)
+	if err := os.WriteFile(p, []byte(e.After), 0o600); err != nil {
+		return err
+	}
+	defer os.WriteFile(p, []byte(e.Before), 0o600)
+	fn(dir)
+	return nil
+}
+
+func kexV1(dir string, f kex.Finding, e kex.Edit, collectAll func(string) []kex.Finding) verify.Result {
+	r := verify.Result{Property: "V1 applies cleanly"}
+	rm, add := verify.Changed(e.Before, e.After)
+	if rm > 2 || add > 2 {
+		r.Detail = fmt.Sprintf("%d lines removed, %d added: outside the template's scope", rm, add)
+		return r
+	}
+	var after []kex.Finding
+	withEdit(dir, e, func(root string) { after = collectAll(root) })
+	for _, g := range after {
+		if g.File == f.File && g.Subject == f.Subject && g.Status != kex.Compliant {
+			r.Detail = "after the change the collector still reports " + g.Rule
+			return r
+		}
+	}
+	r.Pass, r.Detail = true, fmt.Sprintf("re-read: %s is now compliant; %d line(s) changed", f.Subject, max(rm, add))
+	return r
+}
+
+func kexV8(dir string, f kex.Finding, e kex.Edit, collectAll func(string) []kex.Finding) verify.Result {
+	r := verify.Result{Property: "V8 rolls back exactly"}
+	var again []kex.Finding
+	withEdit(dir, e, func(root string) {})
+	b, _ := os.ReadFile(filepath.Join(dir, e.Path))
+	if string(b) != e.Before {
+		r.Detail = "restoring the file did not give back the original bytes"
+		return r
+	}
+	again = collectAll(dir)
+	for _, g := range again {
+		if g.ID == f.ID && g.Status == f.Status && g.Current == f.Current {
+			r.Pass, r.Detail = true, "rollback is byte-identical and the finding returns unchanged"
+			return r
+		}
+	}
+	r.Detail = "after rollback the original finding is not found again"
+	return r
+}
+
+// Encode writes the result, refusing one larger than MaxResultBytes.
+func Encode(w io.Writer, r Result) error {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if len(b) > MaxResultBytes {
+		return fmt.Errorf("result of %d bytes exceeds the limit", len(b))
+	}
+	_, err = w.Write(b)
+	return err
+}
+
+// hasMainPackage reports whether the module rooted at dir has a main
+// package outside vendor, testdata and nested modules.
+func hasMainPackage(dir string) bool {
+	found := false
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if found {
+			return filepath.SkipAll
+		}
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != dir && (d.Name() == "vendor" || d.Name() == "testdata" || fileExists(filepath.Join(p, "go.mod"))) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+			b, _ := os.ReadFile(p)
+			if reMainPkg.Match(b) {
+				found = true
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+var reMainPkg = regexp.MustCompile(`(?m)^package main\b`)
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }

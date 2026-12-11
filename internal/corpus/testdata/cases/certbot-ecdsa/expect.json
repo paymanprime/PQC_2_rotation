@@ -1,0 +1,2 @@
+{"findings":[],
+ "note":"Let's Encrypt issues ECDSA leaves from P-384 intermediates (catalogue: compliant); labelled with an affected finding at first, corrected"}

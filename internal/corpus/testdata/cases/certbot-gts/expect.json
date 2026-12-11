@@ -1,0 +1,1 @@
+{"findings":[{"client":"certbot","file":"etc/letsencrypt/renewal/api.example.org.conf","status":"action"}]}

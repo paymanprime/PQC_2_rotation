@@ -170,11 +170,14 @@ func SetAppRole(ctx context.Context, db *sql.DB, role, password string) error {
 	stmts = append(stmts,
 		// Utility statements take no parameters; the verifier is base64 and
 		// separators only, and is quoted anyway.
-		`ALTER ROLE `+role+` LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD `+quoteLiteral(verifier),
+		`ALTER ROLE `+role+` LOGIN PASSWORD `+quoteLiteral(verifier),
 		`REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
 		`GRANT USAGE ON SCHEMA public TO `+role,
 		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO `+role,
-		`REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON schema_migrations FROM `+role,
+		// Taken back explicitly, so that a broader grant made by hand during
+		// an incident is undone by the next migration run.
+		`REVOKE TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA public FROM `+role,
+		`REVOKE INSERT, UPDATE, DELETE ON schema_migrations FROM `+role,
 		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO `+role,
 		`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO `+role,
 	)
@@ -183,6 +186,16 @@ func SetAppRole(ctx context.Context, db *sql.DB, role, password string) error {
 			// The statement holding the verifier is not repeated in the error.
 			return fmt.Errorf("setting up role %s: %w", role, err)
 		}
+	}
+	// A role created here has none of these; one created by hand might.
+	// Only a superuser may take some of them away, so say so and stop.
+	var super, createdb, createrole, bypass bool
+	if err := tx.QueryRowContext(ctx, `SELECT rolsuper, rolcreatedb, rolcreaterole, rolbypassrls FROM pg_roles WHERE rolname = $1`, role).
+		Scan(&super, &createdb, &createrole, &bypass); err != nil {
+		return err
+	}
+	if super || createdb || createrole || bypass {
+		return fmt.Errorf("role %s may create databases or roles or bypass row-level security; the services must not: remove those attributes by hand", role)
 	}
 	return tx.Commit()
 }

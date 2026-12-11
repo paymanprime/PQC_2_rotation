@@ -1,0 +1,279 @@
+package kex
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+const repo = "testdata/repo"
+
+func byRule(fs []Finding) map[string]Finding {
+	out := map[string]Finding{}
+	for _, f := range fs {
+		out[f.Subject] = f
+	}
+	return out
+}
+
+func TestNginxV(t *testing.T) {
+	v := ParseNginxV("nginx version: nginx/1.27.3\nbuilt with OpenSSL 3.5.0 8 Apr 2025\nrunning with OpenSSL 3.0.13 30 Jan 2024\n")
+	if v.String() != "3.0.13" || v.AtLeast(3, 5) {
+		t.Fatalf("running-with must win: %v", v)
+	}
+	if v := ParseNginxV("built with OpenSSL 3.5.4 30 Sep 2025\n"); !v.AtLeast(3, 5) {
+		t.Fatal(v)
+	}
+}
+
+func TestNginx(t *testing.T) {
+	fs, problems, err := Nginx(repo, OpenSSLVersion{3, 5, 4, true})
+	if err != nil || len(problems) > 0 {
+		t.Fatal(err, problems)
+	}
+	got := byRule(fs)
+	want := map[string][3]string{
+		"http ssl_ecdh_curve":                           {"tls.groups.explicit-no-hybrid", "change", "?X25519MLKEM768/X25519:prime256v1:secp384r1"},
+		"http > server api.example.com ssl_ecdh_curve":  {"tls.groups.single-tier", "change", "?X25519MLKEM768/X25519"},
+		"http > server gov.example.com ssl_ecdh_curve":  {"tls.groups.explicit-no-hybrid", "change", "?SecP384r1MLKEM1024/secp384r1"},
+		"http > server done.example.com ssl_ecdh_curve": {"", "compliant", ""},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d findings: %+v", len(got), fs)
+	}
+	for subj, w := range want {
+		f := got[subj]
+		if f.Rule != w[0] || string(f.Status) != w[1] || f.Target != w[2] {
+			t.Errorf("%s: %s %s %q", subj, f.Rule, f.Status, f.Target)
+		}
+	}
+	// The same configuration on OpenSSL 3.0 is blocked, and unknown is assisted.
+	fs, _, _ = Nginx(repo, OpenSSLVersion{3, 0, 13, true})
+	if f := byRule(fs)["http ssl_ecdh_curve"]; f.Status != Blocked {
+		t.Fatalf("3.0: %s", f.Status)
+	}
+	fs, _, _ = Nginx(repo, OpenSSLVersion{})
+	if f := byRule(fs)["http ssl_ecdh_curve"]; f.Status != Assisted || f.Check == "" {
+		t.Fatalf("unknown: %s", f.Status)
+	}
+	// The edit changes the argument and nothing else.
+	fs, _, _ = Nginx(repo, OpenSSLVersion{3, 5, 4, true})
+	e, err := NginxEdit(repo, byRule(fs)["http > server api.example.com ssl_ecdh_curve"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.After, "ssl_ecdh_curve ?X25519MLKEM768/X25519;\n") || strings.Count(e.After, "\n") != strings.Count(e.Before, "\n") ||
+		strings.Replace(e.After, "ssl_ecdh_curve ?X25519MLKEM768/X25519;", `ssl_ecdh_curve "X25519MLKEM768:X25519";`, 1) != e.Before {
+		t.Fatalf("edit:\n%s", e.After)
+	}
+}
+
+func TestNginxParseErrors(t *testing.T) {
+	for _, src := range []string{"http {", "}", "a \"b;", "server { listen 443 }"} {
+		if _, err := ParseNginx("x.conf", src); err == nil {
+			t.Errorf("%q parsed", src)
+		}
+	}
+}
+
+func TestELB(t *testing.T) {
+	b, _ := os.ReadFile(filepath.Join(repo, "infra/lb.tf"))
+	fs := ELBTerraform("infra/lb.tf", string(b))
+	got := byRule(fs)
+	if len(fs) != 3 || got["aws_lb_listener.https"].Target != "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09" ||
+		got["aws_lb_listener.legacy"].Status != Assisted || got["aws_lb_listener.legacy"].Current != "ELBSecurityPolicy-2016-08 (default)" ||
+		got["aws_lb_listener.pq"].Status != Compliant {
+		t.Fatalf("%+v", fs)
+	}
+	e, _ := ELBTerraformEdit(repo, got["aws_lb_listener.https"])
+	if !strings.Contains(e.After, `ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"`) {
+		t.Fatalf("edit:\n%s", e.After)
+	}
+	e, _ = ELBTerraformEdit(repo, got["aws_lb_listener.legacy"])
+	if !strings.Contains(e.After, "  protocol          = \"HTTPS\"\n  ssl_policy = \"ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09\"\n  certificate_arn   = aws_acm_certificate.old.arn") {
+		t.Fatalf("insert:\n%s", e.After)
+	}
+	b, _ = os.ReadFile(filepath.Join(repo, "cfn/listener.yaml"))
+	cf := ELBCloudFormation("cfn/listener.yaml", string(b))
+	if len(cf) != 1 || cf[0].Target != "ELBSecurityPolicy-TLS13-1-2-PQ-2025-09" || cf[0].Line != 7 {
+		t.Fatalf("cfn: %+v", cf)
+	}
+}
+
+func TestSSHD(t *testing.T) {
+	for _, c := range []struct {
+		banner, status, target string
+	}{
+		{"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10", "blocked", ""},
+		{"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20", "change", "sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512"},
+		{"SSH-2.0-OpenSSH_9.9", "change", "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512"},
+		{"SSH-2.0-OpenSSH_10.0", "change", "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512"},
+		{"", "assisted", "sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512"},
+	} {
+		fs := SSHD(repo, ParseSSHBanner(c.banner))
+		if len(fs) != 1 {
+			t.Fatalf("%d findings", len(fs))
+		}
+		f := fs[0]
+		// The drop-in is read first (Include at the top), so its value wins.
+		if f.File != "ssh/sshd_config.d/10-hardening.conf" || string(f.Status) != c.status || (c.target != "" && f.Target != c.target) {
+			t.Errorf("%q: %s %s %q", c.banner, f.File, f.Status, f.Target)
+		}
+	}
+	f := SSHD(repo, ParseSSHBanner("SSH-2.0-OpenSSH_9.6p1"))[0]
+	e, _ := SSHDEdit(repo, f)
+	if !strings.Contains(e.After, "\nKexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,") {
+		t.Fatalf("edit:\n%s", e.After)
+	}
+}
+
+func TestGo(t *testing.T) {
+	dock, _ := os.ReadFile(filepath.Join(repo, "svc/Dockerfile"))
+	tc := DockerGoVersion(string(dock))
+	if tc != [2]int{1, 24} {
+		t.Fatalf("toolchain %v", tc)
+	}
+	mod, _ := os.ReadFile(filepath.Join(repo, "svc/go.mod"))
+	fs := GoModule("svc/go.mod", string(mod), tc)
+	if len(fs) != 1 || fs[0].Status != Change {
+		t.Fatalf("go.mod: %+v", fs)
+	}
+	if f := GoModule("svc/go.mod", string(mod), [2]int{1, 23}); f[0].Status != Blocked {
+		t.Fatal("old toolchain must block")
+	}
+	src, _ := os.ReadFile(filepath.Join(repo, "svc/cmd/api/main.go"))
+	gs := GoSource("svc/cmd/api/main.go", string(src))
+	if len(gs) != 1 || gs[0].Current != "X25519, CurveP256" || gs[0].Line != 11 {
+		t.Fatalf("source: %+v", gs)
+	}
+	env := GoEnv("svc/Dockerfile", string(dock))
+	k8s, _ := os.ReadFile(filepath.Join(repo, "k8s/api.yaml"))
+	env = append(env, GoEnv("k8s/api.yaml", string(k8s))...)
+	if len(env) != 2 {
+		t.Fatalf("env: %+v", env)
+	}
+	e, _ := GoEnvEdit(repo, env[0])
+	if !strings.Contains(e.After, "ENV GODEBUG=http2client=0\n") {
+		t.Fatalf("env edit:\n%s", e.After)
+	}
+}
+
+// TestGoEditsTakeEffect builds the fixture service before and after the
+// go.mod and source edits with the local toolchain and reads the groups
+// its client offers. It needs the go command.
+func TestGoEditsTakeEffect(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go command")
+	}
+	dir := t.TempDir()
+	write := func(p, s string) {
+		os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o755)
+		os.WriteFile(filepath.Join(dir, p), []byte(s), 0o644)
+	}
+	mod, _ := os.ReadFile(filepath.Join(repo, "svc/go.mod"))
+	write("go.mod", string(mod))
+	write("main.go", offerProgram)
+	offers := func() string {
+		cmd := exec.Command("go", "run", ".")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOFLAGS=-mod=mod")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if got := offers(); strings.Contains(got, "X25519MLKEM768") {
+		t.Fatalf("go 1.22 module offered the hybrid: %s", got)
+	}
+	f := GoModule("go.mod", string(mod), [2]int{1, 24})[0]
+	e, err := GoModuleEdit(dir, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("go.mod", e.After)
+	if got := offers(); !strings.HasPrefix(got, "[X25519MLKEM768 ") {
+		t.Fatalf("after godebug tlsmlkem=1: %s", got)
+	}
+}
+
+const offerProgram = `package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"net"
+)
+
+func main() {
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	go func() {
+		c, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+		if err == nil {
+			c.Close()
+		}
+	}()
+	conn, _ := ln.Accept()
+	tls.Server(conn, &tls.Config{GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+		fmt.Println(h.SupportedCurves)
+		return nil, fmt.Errorf("stop")
+	}}).Handshake()
+}
+`
+
+func TestGoSourceEditCompiles(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("no go command")
+	}
+	src, _ := os.ReadFile(filepath.Join(repo, "svc/cmd/api/main.go"))
+	f := GoSource("svc/cmd/api/main.go", string(src))[0]
+	e, err := GoSourceEdit(repo, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.After, "CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}") {
+		t.Fatalf("edit:\n%s", e.After)
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module x\n\ngo 1.24\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte(e.After), 0o644)
+	cmd := exec.Command("go", "run", ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "3" {
+		t.Fatalf("edited source does not build and run: %v\n%s", err, out)
+	}
+}
+
+// TestTwinCoversTemplates checks that the lab's load-balancer twin has a
+// listener for every policy the ELB template can move from or to, so no
+// policy change reaches a customer without a measured matrix behind it.
+func TestTwinCoversTemplates(t *testing.T) {
+	b, err := os.ReadFile("../../deploy/terraform/stage2/lab.tf")
+	if err != nil {
+		t.Skip(err)
+	}
+	s := string(b)
+	block := s[strings.Index(s, "twin_policies = ["):]
+	block = block[:strings.Index(block, "]")]
+	have := map[string]bool{}
+	for _, m := range regexp.MustCompile(`"(ELBSecurityPolicy-[^"]+)"`).FindAllStringSubmatch(block, -1) {
+		have[m[1]] = true
+	}
+	need := []string{ELBPolicyDefault, ELBRecommended}
+	for from, to := range pqTwin {
+		need = append(need, from, to)
+	}
+	for _, n := range need {
+		if !have[n] {
+			t.Errorf("twin lacks %s", n)
+		}
+	}
+	if len(have) > 50 {
+		t.Errorf("%d listeners: over the default per-load-balancer listener quota (50)", len(have))
+	}
+}

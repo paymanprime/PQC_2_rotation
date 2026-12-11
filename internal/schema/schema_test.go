@@ -18,7 +18,7 @@ import (
 
 func TestMigrationsEmbedded(t *testing.T) {
 	ms, err := schema.Migrations()
-	if err != nil || len(ms) < 2 || ms[0].Version != "001_init" || ms[1].Version != "002_outbox" {
+	if err != nil || len(ms) < 3 || ms[0].Version != "001_init" || ms[1].Version != "002_outbox" || ms[2].Version != "003_app" {
 		t.Fatalf("%v %+v", err, ms)
 	}
 }

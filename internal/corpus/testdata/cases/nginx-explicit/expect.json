@@ -1,0 +1,1 @@
+{"findings":[{"client":"nginx","file":"etc/nginx/nginx.conf","status":"assisted"}]}
