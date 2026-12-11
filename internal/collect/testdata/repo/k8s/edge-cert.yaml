@@ -1,0 +1,30 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: edge
+  namespace: web
+spec:
+  secretName: edge-tls
+  dnsNames:
+    - edge.example.com
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Never
+  issuerRef:
+    name: gts
+    kind: ClusterIssuer
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: internal
+  namespace: web
+spec:
+  secretName: internal-tls
+  dnsNames:
+    - internal.example.com
+  renewBefore: 360h
+  issuerRef:
+    name: gts
+    kind: ClusterIssuer

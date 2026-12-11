@@ -1,0 +1,9 @@
+[
+  {"Certificate": {"CertificateArn": "arn:aws:acm:us-east-1:111122223333:certificate/aaaa", "DomainName": "app.example.com",
+    "KeyAlgorithm": "EC-prime256v1", "Type": "AMAZON_ISSUED", "Status": "ISSUED",
+    "NotBefore": "2026-11-20T00:00:00+00:00", "NotAfter": "2027-06-06T23:59:59+00:00",
+    "InUseBy": ["arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/app/main/abc"], "RenewalEligibility": "ELIGIBLE"}},
+  {"Certificate": {"CertificateArn": "arn:aws:acm:us-east-1:111122223333:certificate/bbbb", "DomainName": "old.example.com",
+    "KeyAlgorithm": "RSA-2048", "Type": "IMPORTED", "Status": "ISSUED",
+    "NotBefore": 1760000000, "NotAfter": 1791536000, "InUseBy": [], "RenewalEligibility": "INELIGIBLE"}}
+]

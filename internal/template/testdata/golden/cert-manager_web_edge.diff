@@ -1,0 +1,15 @@
+--- a/k8s/edge-cert.yaml
++++ b/k8s/edge-cert.yaml
+@@ -8,9 +8,9 @@
+   dnsNames:
+     - edge.example.com
+   privateKey:
+-    algorithm: ECDSA
+-    size: 256
+-    rotationPolicy: Never
++    algorithm: RSA
++    size: 3072
++    rotationPolicy: Always
+   issuerRef:
+     name: gts
+     kind: ClusterIssuer

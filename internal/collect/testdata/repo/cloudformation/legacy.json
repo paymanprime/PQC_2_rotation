@@ -1,0 +1,9 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Resources": {
+    "LegacyCert": {
+      "Type": "AWS::CertificateManager::Certificate",
+      "Properties": { "DomainName": "legacy.example.com", "ValidationMethod": "DNS" }
+    }
+  }
+}
