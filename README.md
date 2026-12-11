@@ -4,11 +4,12 @@ The Classical-Crypto Triage and Rotation Autopilot, built stage by stage
 from the plans of December 2026. This repository holds the product's code,
 its infrastructure and its delivery pipeline.
 
-**Current stage: Stage 2, the App beta and version 1.** Stage 1 was the
-certificate wedge: from 15 March 2027 Chrome stops trusting certificate
-chains that include a CA certificate with an ECDSA P-256 key, and Stage 1
-gave design partners a command-line tool, e-mail alerts and deadline-day
-tooling around the public self-check of Stage 0. Stage 2 adds:
+**Current stage: Stage 3, keys, tokens and staged rollout (version 1.5).**
+Stage 1 was the certificate wedge: from 15 March 2027 Chrome stops trusting
+certificate chains that include a CA certificate with an ECDSA P-256 key,
+and Stage 1 gave design partners a command-line tool, e-mail alerts and
+deadline-day tooling around the public self-check of Stage 0. Stage 2
+added:
 
 - **A GitHub App** (`cmd/app`): organisations install it; it scans their
   repositories in a sandbox with no credentials and no route out, keeps a
@@ -23,6 +24,25 @@ tooling around the public self-check of Stage 0. Stage 2 adds:
   customer's account, with an external identifier per connection, scanned
   daily for ACM certificates and load-balancer policies.
 
+Stage 3 adds the changes that need a staged rollout, because a mistake
+locks people out or breaks every client at once:
+
+- **A customer-side runner** (`cmd/runner`, `deploy/helm/autopilot-runner`):
+  outbound only, it probes and reads only what its allow-list names and
+  sends back counts, over TLS 1.3 with X25519MLKEM768 and ML-DSA-65
+  certificates from a CA whose key stays in KMS (`app runner-control`).
+- **Canaries** (`internal/canary`, `internal/logtap`): a two-arm sequential
+  test on handshake failures, window by window, from nginx, sshd or
+  load-balancer connection logs, with a soak when traffic is thin. It
+  recommends promote or roll back on the pull request and the board; the
+  customer's deployment moves the traffic.
+- **Staged rotations**: SSH host keys that wait until every known client has
+  the new key, token-signing keys on a schedule that rejects no valid
+  token, and deploy keys replaced only after the pipeline works with the
+  new one (`internal/hostkey`, `tokenkey`, `deploykey`).
+- **V4** (downgrade resistance) in every lab run, a monthly rollback
+  rehearsal, more server stacks, and a CycloneDX 1.6 CBOM per tenant.
+
 ## Layout
 
 | Path | What |
@@ -32,7 +52,8 @@ tooling around the public self-check of Stage 0. Stage 2 adds:
 | `cmd/alerts` | The alerts service: re-checks, alerts, the outbox, retention |
 | `cmd/migrate` | Database migrations, the application role, opt-outs |
 | `cmd/sweeptask` | The scheduled deadline-day sweep |
-| `cmd/app` | The GitHub App: `app web` (webhooks, board) and `app worker` (jobs) |
+| `cmd/app` | The GitHub App: `app web` (webhooks, board), `app worker` (jobs) and `app runner-control` (the runners' endpoint) |
+| `cmd/runner` | The customer-side runner: `enrol`, `run`, `version` |
 | `cmd/scantask` | The scan sandbox task: one archive in, one result out, through presigned links |
 | `cmd/labrun` | Runs the key-exchange templates in the lab and writes lab runs |
 | `cmd/validate`, `cmd/ccadb-pem` | Stage 0 validation and the known-intermediates bundle |
@@ -46,10 +67,12 @@ tooling around the public self-check of Stage 0. Stage 2 adds:
 | `internal/platform`, `store` | The App: events, jobs, the board, evidence, lifecycle; tenant-scoped PostgreSQL access |
 | `internal/scanjob`, `scantask`, `fetch`, `redact` | What the sandbox runs: archive extraction with limits, collectors, templates, checks, redaction |
 | `internal/kex`, `lab`, `labrun`, `labruns`, `corpus` | Key-exchange collectors and templates; the lab matrix and its runner; recorded lab runs; the accuracy corpus |
-| `internal/awsconn`, `fakeaws` | The AWS connector and a fake AWS for tests |
+| `internal/awsconn`, `fakeaws` | The AWS connector (and KMS, S3 log reads) and a fake AWS for tests |
+| `internal/runner`, `canary`, `logtap`, `rollout` | The runner and its control endpoint; the canary controller; log taps; rollout plans |
+| `internal/hostkey`, `tokenkey`, `deploykey`, `cbom` | Host-key, token-key and deploy-key rotation; the CBOM |
 | `third_party/pq` | `github.com/lib/pq` v1.12.3, copied unchanged (see its README) |
-| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0`, `stage1`, `stage2` (the service now), `lab` (the lab account) |
-| `deploy/lab`, `deploy/runbooks` | The lab runner image; runbooks for the App's setup, key and operations |
+| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0`, `stage1`, `stage2`, `stage3` (the service now), `lab` (the lab account) |
+| `deploy/lab`, `deploy/runbooks`, `deploy/helm` | The lab runner image and the monthly rehearsal; runbooks for the App's setup, key and operations; the runner's Helm chart |
 | `scripts/` | Rollout, smoke test, sweep, opt-outs, releases, root store and third-party checks, scratch PostgreSQL |
 | `docs/` | Bootstrap, runbooks, deadline day, launch checklist, notes on each stage |
 
@@ -69,8 +92,9 @@ scripts/pgtest.sh stop
 scripts/release/test_release.sh        # needs Python cryptography >= 50
 ```
 
-The lab tests that start nginx and sshd need root and skip without it; CI
-runs them as root in the `lab` job. To record lab runs on this machine:
+The lab tests that start nginx, sshd, HAProxy and Apache need root and skip
+without it; CI runs them as root in the `lab` job. To record lab runs on
+this machine (the monthly rehearsal does this with `-prune -strict`):
 
 ```sh
 sudo go run ./cmd/labrun -out /tmp/runs     # Go templates on this toolchain, sshd on this OpenSSH
@@ -119,12 +143,14 @@ Read from the environment at start-up; bad values stop the process.
 [`docs/bootstrap-aws.md`](docs/bootstrap-aws.md) goes from nothing to a
 running staging and production service. Until its last step sets the
 repository variable `DEPLOY_ENABLED`, the deploy workflow does nothing.
-After that, every merge to `main` builds six signed images, rolls them out
+After that, every merge to `main` builds six signed images (runner control
+runs in the App's), rolls them out
 to staging (infrastructure, then migrations, then the new images), runs the
 smoke tests, waits for a person's approval and does the same in production.
 The App starts once its GitHub secrets and key are in place
 ([`deploy/runbooks/app-setup.md`](deploy/runbooks/app-setup.md)).
-Releases of the tool are made by pushing a `v*` tag, once
+Releases of the tool and of the runner (binaries, and a signed image on the
+GitHub Container Registry) are made by pushing a `v*` tag, once
 `RELEASE_ENABLED` is set.
 
 Operations: [`docs/runbooks.md`](docs/runbooks.md),
@@ -133,8 +159,9 @@ Operations: [`docs/runbooks.md`](docs/runbooks.md),
 
 ## Status
 
-[`docs/stage2.md`](docs/stage2.md) records what Stage 2 built, how it was
-verified, where it departs from the Stage 2 plan and the starter code, and
-what still needs GitHub, the AWS accounts, the network or people.
-[`docs/stage1.md`](docs/stage1.md) does the same for Stage 1. [`docs/stage0.md`](docs/stage0.md)
+[`docs/stage3.md`](docs/stage3.md) records what Stage 3 built, how it was
+verified, where it departs from the Stage 3 report and the starter code, and
+what still needs customers, the AWS accounts, the network or people.
+[`docs/stage2.md`](docs/stage2.md) does the same for Stage 2, and
+[`docs/stage1.md`](docs/stage1.md) for Stage 1. [`docs/stage0.md`](docs/stage0.md)
 does the same for Stage 0.

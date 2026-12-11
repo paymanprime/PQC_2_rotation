@@ -101,8 +101,8 @@ jobs:
 
   # Stage 3 fuzz targets: the parsers of attacker-controlled bytes (archive
   # extraction, the downgrade intermediary's ClientHello rewrite, the
-  # configuration collectors and edits, the log taps), a minute each on
-  # every change. Longer runs happen by hand before a release.
+  # configuration collectors and edits, the log taps). Inputs that fail are
+  # kept under testdata/fuzz as seeds.
   fuzz:
     runs-on: ubuntu-24.04
     strategy:
@@ -122,7 +122,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
-      - run: go test -run '^$' -fuzz '^${{ matrix.target.fn }}$' -fuzztime 60s ${{ matrix.target.pkg }}
+      # A minute on pull requests, ten minutes on each merge to main.
+      - run: go test -run '^$' -fuzz '^${{ matrix.target.fn }}$' -fuzztime ${{ github.event_name == 'push' && '10m' || '60s' }} ${{ matrix.target.pkg }}
 
   # The customer-side runner's Helm chart: lint it, and render it with the
   # values the board's install command sets.
