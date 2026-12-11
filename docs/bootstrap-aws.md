@@ -140,6 +140,10 @@ In the repository's settings:
    | `production` | `DOMAIN` | `check.example.com` |
    | `production` | `ZONE_ID` | production hosted zone ID |
    | `production` | `ALERT_EMAIL`, `ABUSE_EMAIL` | addresses |
+   | `staging` | `APP_DOMAIN` | `app.staging.check.example.com` (Stage 2) |
+   | `staging` | `GITHUB_APP_ID`, `GITHUB_CLIENT_ID` | the staging App's IDs ([`app-setup.md`](../deploy/runbooks/app-setup.md)) |
+   | `production` | `APP_DOMAIN` | `app.check.example.com` (Stage 2) |
+   | `production` | `GITHUB_APP_ID`, `GITHUB_CLIENT_ID` | the production App's IDs |
    | `release` | `AWS_RELEASE_ROLE_ARN` | `release-signer` role ARN (production) |
    | repository | `RELEASE_ENABLED` | `true` once `keys/release-mldsa65.der` is committed |
 
@@ -149,13 +153,15 @@ In the repository's settings:
    points reporters to it).
 4. **Rules for `main`:** require a pull request, the CI checks (`go`,
    `python`, `rootstore`, the five `terraform` jobs, `image`) and signed
-   commits. With more than one engineer, require one review.
+   commits. With more than one engineer, require one review. From Stage 2
+   also `lab`, `lab-matrix` and the two new `terraform` jobs (`stage2`,
+   `lab`).
 
 ## 7. First deploy
 
 Set the repository variable `DEPLOY_ENABLED` to `true`, then run the
 **deploy** workflow on `main` (Actions, deploy, Run workflow). It builds and
-signs the four images, rolls out staging (`scripts/rollout.sh`:
+signs the six images, rolls out staging (`scripts/rollout.sh`:
 infrastructure with the running images, then the migration task, then the
 new images), runs the smoke test, waits for approval and does the same in
 production.
@@ -167,7 +173,10 @@ through DNS and the load balancer comes up. Afterwards:
   alarms reach no one until it is confirmed.
 - The incomplete-chain fixture in staging needs about five minutes after the
   apply to get its certificate.
-- `terraform output` in `deploy/terraform/stage1` shows the egress
+- The GitHub App stays at no tasks until its secrets and key are in place:
+  follow [`app-setup.md`](../deploy/runbooks/app-setup.md), then deploy
+  again.
+- `terraform output` in `deploy/terraform/stage2` shows the egress
   addresses, the IPv6 prefix and the reverse name, which the about page also
   shows, and the sweep bucket.
 - SES starts in the sandbox: request production access

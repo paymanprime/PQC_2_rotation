@@ -4,21 +4,24 @@ The Classical-Crypto Triage and Rotation Autopilot, built stage by stage
 from the plans of December 2026. This repository holds the product's code,
 its infrastructure and its delivery pipeline.
 
-**Current stage: Stage 1, the certificate wedge.** From 15 March 2027
-Chrome stops trusting certificate chains that include a CA certificate with
-an ECDSA P-256 key. Stage 1 adds, to the public self-check of Stage 0:
+**Current stage: Stage 2, the App beta and version 1.** Stage 1 was the
+certificate wedge: from 15 March 2027 Chrome stops trusting certificate
+chains that include a CA certificate with an ECDSA P-256 key, and Stage 1
+gave design partners a command-line tool, e-mail alerts and deadline-day
+tooling around the public self-check of Stage 0. Stage 2 adds:
 
-- **`autopilot`**, a command-line tool design partners run on their own
-  repositories. It finds every certificate whose issuance a file controls
-  (certbot, acme.sh, lego, Caddy, Traefik, cert-manager, Terraform and
-  CloudFormation ACM, `aws acm describe-certificate`), dates each against the
-  deadline, writes the change, verifies it, rolls it back exactly, and keeps
-  an evidence record. Releases are signed with ML-DSA-65 and Sigstore.
-- **E-mail alerts** on the self-check: double opt-in, an hourly re-check of
-  each watched name, a message when its result changes and reminders while
-  it is not passing.
-- **Deadline-day tooling**: a scheduled sweep of every design partner's
-  names that reports what got worse.
+- **A GitHub App** (`cmd/app`): organisations install it; it scans their
+  repositories in a sandbox with no credentials and no route out, keeps a
+  per-tenant deadline queue on a board behind GitHub sign-in, and opens pull
+  requests with verified changes and a check run. After a merge it keeps an
+  evidence record and re-checks the host the change names.
+- **Key exchange** (`internal/kex`): hybrid post-quantum TLS for nginx, AWS
+  load balancers and Go, and SSH for OpenSSH, each change backed by a lab
+  run of its template on the server version it depends on
+  (`internal/lab`, `cmd/labrun`, `internal/labruns`).
+- **An AWS connector** (`internal/awsconn`): a read-only role in the
+  customer's account, with an external identifier per connection, scanned
+  daily for ACM certificates and load-balancer policies.
 
 ## Layout
 
@@ -29,6 +32,9 @@ an ECDSA P-256 key. Stage 1 adds, to the public self-check of Stage 0:
 | `cmd/alerts` | The alerts service: re-checks, alerts, the outbox, retention |
 | `cmd/migrate` | Database migrations, the application role, opt-outs |
 | `cmd/sweeptask` | The scheduled deadline-day sweep |
+| `cmd/app` | The GitHub App: `app web` (webhooks, board) and `app worker` (jobs) |
+| `cmd/scantask` | The scan sandbox task: one archive in, one result out, through presigned links |
+| `cmd/labrun` | Runs the key-exchange templates in the lab and writes lab runs |
 | `cmd/validate`, `cmd/ccadb-pem` | Stage 0 validation and the known-intermediates bundle |
 | `internal/collect`, `deadline`, `catalogue`, `queue`, `template`, `verify`, `evidence`, `yamlite` | The tool: collectors, deadline model, chain catalogue, ranking, changes, V1/V7/V8, evidence |
 | `internal/selfcheck` | The self-check's server, pages, sign-up and internal API |
@@ -36,8 +42,14 @@ an ECDSA P-256 key. Stage 1 adds, to the public self-check of Stage 0:
 | `internal/schema`, `pgstore`, `pgtest` | Migrations; the PostgreSQL store; test databases |
 | `internal/awssig`, `sesmail`, `s3obj` | SigV4 signing and the two AWS calls we make (SES, S3), standard library only |
 | `internal/probe`, `chain`, `check`, `guard`, `limit`, `sweep` | Handshakes, verdicts, one check, the address guard, limits, the sweep |
+| `internal/ghapp`, `fakegh` | GitHub: App tokens signed in KMS, the token broker, webhooks, OAuth, commits and pull requests; a fake GitHub for tests |
+| `internal/platform`, `store` | The App: events, jobs, the board, evidence, lifecycle; tenant-scoped PostgreSQL access |
+| `internal/scanjob`, `scantask`, `fetch`, `redact` | What the sandbox runs: archive extraction with limits, collectors, templates, checks, redaction |
+| `internal/kex`, `lab`, `labrun`, `labruns`, `corpus` | Key-exchange collectors and templates; the lab matrix and its runner; recorded lab runs; the accuracy corpus |
+| `internal/awsconn`, `fakeaws` | The AWS connector and a fake AWS for tests |
 | `third_party/pq` | `github.com/lib/pq` v1.12.3, copied unchanged (see its README) |
-| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0`, `stage1` (the service now) |
+| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0`, `stage1`, `stage2` (the service now), `lab` (the lab account) |
+| `deploy/lab`, `deploy/runbooks` | The lab runner image; runbooks for the App's setup, key and operations |
 | `scripts/` | Rollout, smoke test, sweep, opt-outs, releases, root store and third-party checks, scratch PostgreSQL |
 | `docs/` | Bootstrap, runbooks, deadline day, launch checklist, notes on each stage |
 
@@ -55,6 +67,13 @@ eval "$(scripts/pgtest.sh start)"      # a scratch PostgreSQL; without it, datab
 go test -race -count=1 ./...
 scripts/pgtest.sh stop
 scripts/release/test_release.sh        # needs Python cryptography >= 50
+```
+
+The lab tests that start nginx and sshd need root and skip without it; CI
+runs them as root in the `lab` job. To record lab runs on this machine:
+
+```sh
+sudo go run ./cmd/labrun -out /tmp/runs     # Go templates on this toolchain, sshd on this OpenSSH
 ```
 
 The tool, on the test repository:
@@ -100,18 +119,22 @@ Read from the environment at start-up; bad values stop the process.
 [`docs/bootstrap-aws.md`](docs/bootstrap-aws.md) goes from nothing to a
 running staging and production service. Until its last step sets the
 repository variable `DEPLOY_ENABLED`, the deploy workflow does nothing.
-After that, every merge to `main` builds four signed images, rolls them out
+After that, every merge to `main` builds six signed images, rolls them out
 to staging (infrastructure, then migrations, then the new images), runs the
-smoke test, waits for a person's approval and does the same in production.
+smoke tests, waits for a person's approval and does the same in production.
+The App starts once its GitHub secrets and key are in place
+([`deploy/runbooks/app-setup.md`](deploy/runbooks/app-setup.md)).
 Releases of the tool are made by pushing a `v*` tag, once
 `RELEASE_ENABLED` is set.
 
-Operations: [`docs/runbooks.md`](docs/runbooks.md) and
-[`docs/deadline-day.md`](docs/deadline-day.md).
+Operations: [`docs/runbooks.md`](docs/runbooks.md),
+[`docs/deadline-day.md`](docs/deadline-day.md) and, for the App,
+[`deploy/runbooks/app-operations.md`](deploy/runbooks/app-operations.md).
 
 ## Status
 
-[`docs/stage1.md`](docs/stage1.md) records what Stage 1 built, how it was
-verified, where it departs from the Stage 1 plan and what still needs the
-AWS accounts, the network or people. [`docs/stage0.md`](docs/stage0.md)
+[`docs/stage2.md`](docs/stage2.md) records what Stage 2 built, how it was
+verified, where it departs from the Stage 2 plan and the starter code, and
+what still needs GitHub, the AWS accounts, the network or people.
+[`docs/stage1.md`](docs/stage1.md) does the same for Stage 1. [`docs/stage0.md`](docs/stage0.md)
 does the same for Stage 0.

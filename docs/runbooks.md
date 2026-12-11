@@ -2,7 +2,10 @@
 
 Operations for the self-check, its alerts and the database (Stage 0 plan,
 Section 19; Stage 1 plan, Sections 10 to 12). Deadline day has its own
-runbook: [`deadline-day.md`](deadline-day.md).
+runbook: [`deadline-day.md`](deadline-day.md). The GitHub App's are in
+`deploy/runbooks`: [`app-setup.md`](../deploy/runbooks/app-setup.md),
+[`app-key.md`](../deploy/runbooks/app-key.md) and
+[`app-operations.md`](../deploy/runbooks/app-operations.md).
 
 The self-check tasks keep nothing that matters in memory, so a restart or a
 rollback loses nothing. From Stage 1 the database holds alert sign-ups, the
@@ -10,7 +13,7 @@ alert ledger, the outbox, shared limits and opt-outs; it has 7 days of
 backups and point-in-time recovery.
 
 Commands below that start with `scripts/` run from the repository root
-after `terraform init` in `deploy/terraform/stage1` (with
+after `terraform init` in `deploy/terraform/stage2` (with
 `-backend-config="key=selfcheck/terraform.tfstate"`), with credentials for
 the account.
 
