@@ -120,6 +120,46 @@ func (t *Tally) add(class, group string, ok bool, reason string) {
 	t.Groups[class][group]++
 }
 
+// Merge adds another tally's counts to this one: an arm's access and error
+// logs, or several hosts of one arm.
+func (t *Tally) Merge(o *Tally) {
+	if o == nil {
+		return
+	}
+	for k, v := range o.Handshakes {
+		t.Handshakes[k] += v
+	}
+	for k, v := range o.Failures {
+		t.Failures[k] += v
+	}
+	for k, gs := range o.Groups {
+		if t.Groups[k] == nil {
+			t.Groups[k] = map[string]int{}
+		}
+		for g, v := range gs {
+			t.Groups[k][g] += v
+		}
+	}
+	if t.Reasons == nil {
+		t.Reasons = map[string]int{}
+	}
+	for k, v := range o.Reasons {
+		t.Reasons[k] += v
+	}
+	t.Skipped += o.Skipped
+}
+
+// Totals is all classes together: handshakes and failures.
+func (t *Tally) Totals() (handshakes, failures int) {
+	for _, v := range t.Handshakes {
+		handshakes += v
+	}
+	for _, v := range t.Failures {
+		failures += v
+	}
+	return
+}
+
 // PQShare is the share of successful handshakes in a class that used a
 // hybrid group.
 func (t *Tally) PQShare(class string) float64 {

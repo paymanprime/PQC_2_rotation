@@ -1,9 +1,12 @@
 package runner
 
 import (
+	"context"
+	"encoding/json"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -62,5 +65,67 @@ func TestReadTailRefusesLinks(t *testing.T) {
 		t.Fatal("followed a symbolic link out of the allowed directory")
 	} else {
 		t.Logf("link refused: %v", err)
+	}
+}
+
+// TestCursor: a mark returns the end; the next read returns only the
+// whole lines written since; a line still being written waits; a rotated
+// file is read from its start.
+func TestCursor(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "access.log")
+	os.WriteFile(p, []byte("old 1\nold 2\n"), 0o600)
+	_, mark, _, err := readFrom(p, &Cursor{Offset: -1}, 0)
+	if err != nil || mark.Offset != 12 {
+		t.Fatalf("mark: %+v %v", mark, err)
+	}
+	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString("new 1\nnew 2\nhalf")
+	lines, next, rotated, _ := readFrom(p, mark, 0)
+	if len(lines) != 2 || lines[0] != "new 1" || rotated || next.Offset != 24 {
+		t.Fatalf("since the mark: %q %+v", lines, next)
+	}
+	f.WriteString(" done\n")
+	f.Close()
+	if lines, next, _, _ = readFrom(p, next, 0); len(lines) != 1 || lines[0] != "half done" {
+		t.Fatalf("completed line: %q", lines)
+	}
+	os.Rename(p, p+".1")
+	os.WriteFile(p, []byte("fresh\n"), 0o600)
+	if lines, _, rotated, _ = readFrom(p, next, 0); !rotated || len(lines) != 1 || lines[0] != "fresh" {
+		t.Fatalf("after rotation: %q %v", lines, rotated)
+	}
+	// A cursor far behind reads only the newest max bytes, whole lines.
+	big := strings.Repeat("0123456789\n", 100)
+	os.WriteFile(p, []byte(big), 0o600)
+	lines, _, _, _ = readFrom(p, &Cursor{Inode: inode(t, p), Offset: 0}, 55)
+	if len(lines) != 4 {
+		t.Fatalf("%d lines from 55 bytes", len(lines))
+	}
+}
+
+func inode(t *testing.T, p string) uint64 {
+	_, c, _, err := readFrom(p, &Cursor{Offset: -1}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.Inode
+}
+
+// TestClients: the sshd-auth job returns identities, never lines.
+func TestClients(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "auth.log")
+	os.WriteFile(p, []byte("2027-04-01T10:00:00Z host sshd[1]: Accepted publickey for deploy from 10.0.0.5 port 50000 ssh2: ED25519 SHA256:abc\n"+
+		"2027-04-02T10:00:00Z host sshd[2]: Accepted publickey for deploy from 10.0.0.6 port 50001 ssh2: ED25519 SHA256:abc\n"+
+		"2027-04-02T11:00:00Z host sshd[3]: Accepted password for root from 10.0.0.9 port 50002 ssh2\n"), 0o600)
+	r := &Runner{Allow: Allow{Logs: []string{p}}}
+	res := r.Run(context.Background(), Job{ID: "a", Kind: "sshd-auth", Path: p})
+	if res.Error != "" || len(res.Clients) != 2 || res.Clients[0].ID != "deploy SHA256:abc" || res.Clients[0].Sessions != 2 || res.Cursor == nil {
+		t.Fatalf("%+v", res)
+	}
+	b, _ := json.Marshal(res)
+	if strings.Contains(string(b), "10.0.0.5") || strings.Contains(string(b), "Accepted") {
+		t.Fatalf("a log line or address left the runner: %s", b)
 	}
 }

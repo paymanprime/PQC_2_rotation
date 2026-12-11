@@ -231,6 +231,27 @@ func (s *SPRT) Observe(failed bool) int {
 	return 0
 }
 
+// ObserveCounts adds n handshakes of which f failed, at once (a soak
+// window), and returns as Observe does.
+func (s *SPRT) ObserveCounts(n, f int) int {
+	if f > n {
+		f = n
+	}
+	s.N += n
+	s.Failures += f
+	s.llr += float64(f)*s.stepFail + float64(n-f)*s.stepOK
+	switch {
+	case s.llr >= s.upper:
+		return +1
+	case s.llr <= s.lower:
+		return -1
+	}
+	return 0
+}
+
+// LLR is the log-likelihood ratio so far.
+func (s *SPRT) LLR() float64 { return s.llr }
+
 // ExpectedN is Wald's approximation to the average number of handshakes
 // before the one-sample test decides, when the true failure rate is p.
 func ExpectedN(p0, p1, alpha, beta, p float64) float64 {

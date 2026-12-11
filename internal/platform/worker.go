@@ -38,6 +38,12 @@ func (p *Platform) RunOnce(ctx context.Context, kinds []string) (bool, error) {
 		err = p.probeEndpoint(ctx, j)
 	case "tenant.purge":
 		err = p.purge(ctx, j)
+	case "canary.window":
+		err = p.canaryWindow(ctx, j)
+	case "rotation.stage":
+		err = p.rotationStage(ctx, j)
+	case "deploykey.replace":
+		err = p.deployKeyJob(ctx, j)
 	default:
 		err = fmt.Errorf("no handler for %s", j.Kind)
 	}

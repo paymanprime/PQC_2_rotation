@@ -199,8 +199,30 @@ func (d *DB) Queue(ctx context.Context, tenant string) ([]Finding, error) {
 	var out []Finding
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT `+findingCols+` FROM finding WHERE resolved_at IS NULL AND status <> 'compliant'
-			ORDER BY CASE status WHEN 'renewal-will-fail' THEN 0 WHEN 'affected' THEN 1 WHEN 'change' THEN 2 WHEN 'assisted' THEN 3 WHEN 'unknown' THEN 4 ELSE 5 END,
+			ORDER BY CASE status WHEN 'renewal-will-fail' THEN 0 WHEN 'affected' THEN 1 WHEN 'weak' THEN 2 WHEN 'change' THEN 3 WHEN 'assisted' THEN 4 WHEN 'unknown' THEN 5 ELSE 6 END,
 			due NULLS LAST, rule, fid`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			f, err := scanFinding(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, f)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// OpenFindings is every finding not resolved, compliant ones included: the
+// inventory, where Queue is the work.
+func (d *DB) OpenFindings(ctx context.Context, tenant string) ([]Finding, error) {
+	var out []Finding
+	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT `+findingCols+` FROM finding WHERE resolved_at IS NULL ORDER BY surface, fid`)
 		if err != nil {
 			return err
 		}

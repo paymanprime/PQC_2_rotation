@@ -133,6 +133,7 @@ func (b *Board) Routes(webhookSecrets [][]byte) http.Handler {
 	mux.HandleFunc("POST /t/{tenant}/runners/token", b.runnerToken)
 	mux.HandleFunc("POST /t/{tenant}/runners/{id}/revoke", b.revokeRunner)
 	mux.HandleFunc("GET /runner-ca.pem", b.runnerCA)
+	b.rolloutRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return headers(mux)
 }
@@ -248,6 +249,7 @@ func render(w http.ResponseWriter, code int, t *template.Template, p page) {
 }
 
 var funcs = template.FuncMap{
+	"sentence": sentence,
 	"date": func(t *time.Time) string {
 		if t == nil {
 			return ""
@@ -256,13 +258,13 @@ var funcs = template.FuncMap{
 	},
 	"badge": func(status string) string {
 		switch status {
-		case "renewal-will-fail", "failed", "blocked", "stale", "gave-up":
+		case "renewal-will-fail", "failed", "blocked", "stale", "gave-up", "weak", "rolled-back", "rollback", "replace-now", "stopped":
 			return "bad"
-		case "affected", "assisted", "unverified", "unknown":
+		case "affected", "assisted", "unverified", "unknown", "quantum-vulnerable", "waiting", "insufficient", "replace", "soak", "marking":
 			return "warn"
-		case "change", "verified", "open":
+		case "change", "verified", "open", "watching", "running", "promote":
 			return "go"
-		case "merged", "compliant", "pass", "closed":
+		case "merged", "compliant", "pass", "closed", "done", "keep":
 			return "done"
 		}
 		return "plain"
@@ -298,7 +300,8 @@ pre{background:#0f1729;color:#e6e9ef;padding:.9rem 1rem;border-radius:8px;overfl
 .stat b{display:block;font-size:1.35rem}.stat span{color:var(--muted);font-size:.85rem}
 form.inline{display:inline}button{font:inherit;font-weight:600;border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:7px;padding:.4rem .9rem;cursor:pointer}
 button.quiet{background:transparent;color:var(--accent)}button.danger{border-color:var(--bad);background:transparent;color:var(--bad)}
-input[type=text]{font:inherit;border:1px solid #c9ced8;border-radius:7px;padding:.4rem .6rem;min-width:22rem;max-width:100%}
+input[type=text],select,textarea{font:inherit;border:1px solid #c9ced8;border-radius:7px;padding:.4rem .6rem;min-width:22rem;max-width:100%;background:#fff}
+textarea{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 label{display:block;font-weight:600;margin:.4rem 0 .25rem}
 .checks li{margin:.2rem 0}.ok{color:var(--go)}.no{color:var(--bad)}.flash{background:var(--go-bg);border-color:#b7dfc6}
 .err{background:var(--bad-bg);border-color:#f3c1bb}
@@ -367,7 +370,22 @@ and every later scan of it uses it.</p></form></div>{{end}}
 {{if .PR}}<dt>Pull request</dt><dd><a href="{{$.Content.PRURL}}">#{{.PR}}</a></dd>{{end}}</dl>
 <ul class="checks">{{range $.Content.Results}}<li>{{if .Pass}}<span class="ok">✓</span>{{else}}<span class="no">✗</span>{{end}} <b>{{.Property}}</b>: {{.Detail}}</li>{{end}}</ul></div>
 {{if or (eq .Status "verified") (eq .Status "open")}}<form method="post" action="../c/{{.ID}}/pr"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>{{if .PR}}Update the pull request{{else}}Open a pull request{{end}}</button></form>{{end}}
-<pre>{{.Diff}}</pre>{{end}}
+<pre>{{.Diff}}</pre>
+{{range $.Content.Canaries}}<div class="card">Canary <a href="/t/{{$.Tenant}}/canary/{{.ID}}"><span class="b {{badge .State}}">{{.State}}</span></a>
+started {{.CreatedAt.UTC.Format "2 Jan 15:04"}} by {{.CreatedBy}}{{with .Note}}: {{.}}{{end}}</div>{{end}}
+{{if $.Content.CanaryForm}}<h2>Watch the rollout</h2><div class="card"><form method="post" action="../c/{{.ID}}/canary"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<p>Deploy the change to a few hosts first. A runner then compares their handshake failures with hosts that do not have it yet,
+window by window, and recommends promote, roll back, or a soak when traffic is too thin. Your deployment moves the traffic.</p>
+<label for="cs">This step (the hosts that have the change)</label><input type="text" id="cs" name="step" placeholder="web-1 of pool web" required>
+<label>Canary arm: runner, nginx access log, nginx error log</label><input type="text" name="canary_runner" placeholder="runner id" style="min-width:10rem" required>
+<input type="text" name="canary_access" placeholder="/var/log/nginx/access.log"> <input type="text" name="canary_error" placeholder="/var/log/nginx/error.log">
+<label>Control arm: runner, access log, error log</label><input type="text" name="control_runner" placeholder="runner id" style="min-width:10rem" required>
+<input type="text" name="control_access"> <input type="text" name="control_error">
+<label>For an sshd change instead: sshd's log on the canary and on the control host</label><input type="text" name="canary_sshd"> <input type="text" name="control_sshd">
+<label for="cf">The access log's format (must include $ssl_curve)</label><input type="text" id="cf" name="format" value="{{$.Content.TapFormat}}" style="min-width:40rem">
+<label for="cl">Later steps, one per line</label><textarea id="cl" name="later" rows="3" cols="40" placeholder="pool web&#10;region us-east-1"></textarea>
+<p><button>Start the canary</button></p><p class="muted small">For the canary's duration, set nginx's error log to level info on both arms:
+failed handshakes are logged there. The runner sends counts, never log lines.</p></form></div>{{end}}{{end}}
 {{with .E}}<h2>Evidence</h2><div class="card"><dl><dt>Outcome</dt><dd>{{if .Outcome}}<span class="b {{badge .Outcome}}">{{.Outcome}}</span>{{else}}open{{end}}</dd>
 {{with .ProbeHost}}<dt>Checked host</dt><dd><code>{{.}}</code>, {{$.Content.E.Probes}} probe(s)</dd>{{end}}
 <dt>Digest</dt><dd><code class="small">{{.Digest}}</code></dd></dl>
@@ -594,6 +612,15 @@ func (b *Board) finding(w http.ResponseWriter, r *http.Request) {
 		}
 		if e, err := b.P.DB.EvidenceFor(ctx, t, c.ID); err == nil {
 			content["E"] = e
+		}
+		cs, _ := b.P.DB.Canaries(ctx, t, c.ID)
+		content["Canaries"] = cs
+		active := false
+		for _, x := range cs {
+			active = active || x.State == "marking" || x.State == "watching" || x.State == "soak" || x.State == "waiting"
+		}
+		if strings.HasPrefix(c.Template, "kex/") && (c.Status == "open" || c.Status == "merged") && !active {
+			content["CanaryForm"], content["TapFormat"] = true, TapFormat
 		}
 	}
 	pg := b.page(s, t, f.Rule)

@@ -84,6 +84,13 @@ type Repo struct {
 	PRs           []*PR
 	Checks        []CheckRun
 	DeployKeys    []DeployKey
+	Comments      []Comment
+}
+
+// Comment is a comment on an issue or pull request.
+type Comment struct {
+	Number int    `json:"number"`
+	Body   string `json:"body"`
 }
 
 // DeployKey is a repository's SSH deploy key. GitHub's deploy keys are
@@ -274,6 +281,21 @@ func (s *Server) PushHuman(full, branch, p, content string) {
 	r.blobs[id] = b
 	flat[p] = treeEntry{Path: p, Mode: "100644", Type: "blob", SHA: id}
 	r.refs[branch] = r.addCommit(commit{Tree: r.buildTree(flat), Parents: []string{parent}, Message: "human"})
+}
+
+// Merge merges a pull request the way a person would with a merge commit:
+// the default branch gets a commit whose tree is the head branch's. It
+// returns the merge commit and the head branch, for the webhook.
+func (s *Server) Merge(full string, number int) (sha, head string) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	r := s.Repos[full]
+	pr := r.PRs[number-1]
+	base, tip := r.refs[r.DefaultBranch], r.refs[pr.Head]
+	m := r.addCommit(commit{Tree: r.commits[tip].Tree, Parents: []string{base, tip}, Message: fmt.Sprintf("Merge pull request #%d", number)})
+	r.refs[r.DefaultBranch] = m
+	pr.State = "merged"
+	return m, pr.Head
 }
 
 // --- HTTP ---
@@ -632,6 +654,20 @@ func (s *Server) repoAPI(w http.ResponseWriter, r *http.Request, t *tokenInfo) {
 		json.NewDecoder(r.Body).Decode(&req)
 		repo.refs[b] = req.SHA
 		writeJSON(w, 200, map[string]string{"ref": "refs/heads/" + b})
+	case strings.HasPrefix(rest, "issues/") && strings.HasSuffix(rest, "/comments") && m == "POST":
+		// Comments on a pull request need pull_requests (or issues) write.
+		if t.perms["pull_requests"] != "write" && !need(w, t, "issues", "write") {
+			return
+		}
+		n, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(rest, "issues/"), "/comments"))
+		if n < 1 || n > len(repo.PRs) {
+			fail(w, 404, "Not Found")
+			return
+		}
+		var req struct{ Body string }
+		json.NewDecoder(r.Body).Decode(&req)
+		repo.Comments = append(repo.Comments, Comment{Number: n, Body: req.Body})
+		writeJSON(w, 201, map[string]any{"id": len(repo.Comments), "body": req.Body})
 	case rest == "pulls" && m == "GET":
 		if !need(w, t, "pull_requests", "read") {
 			return

@@ -288,3 +288,30 @@ func fileMode(ctx context.Context, c *Client, repo, treeSHA, p string) (string, 
 	}
 	return "", fmt.Errorf("%s: empty path", p)
 }
+
+// Comment posts a comment on a pull request (pull requests are issues to
+// GitHub's comments API).
+func Comment(ctx context.Context, c *Client, owner, repo string, number int, body string) error {
+	return c.Do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", url.PathEscape(owner), url.PathEscape(repo), number),
+		map[string]string{"body": body}, nil)
+}
+
+// ReadFile returns a file's content on the default branch.
+func ReadFile(ctx context.Context, c *Client, owner, repo, p string) (string, error) {
+	clean := path.Clean(p)
+	if clean != p || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "..") {
+		return "", fmt.Errorf("bad path %q", p)
+	}
+	var cur struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	if err := c.Do(ctx, http.MethodGet, "/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repo)+"/contents/"+esc(clean), nil, &cur); err != nil {
+		return "", err
+	}
+	if cur.Encoding != "base64" {
+		return "", fmt.Errorf("%s: not a file", p)
+	}
+	b, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(cur.Content, "\n", ""))
+	return string(b), err
+}

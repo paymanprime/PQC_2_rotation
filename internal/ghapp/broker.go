@@ -47,6 +47,14 @@ func ChangeScope(inst int64, repo string) Scope {
 		"contents": "write", "pull_requests": "write", "checks": "write", "metadata": "read"}}
 }
 
+// AdminScope is for deploy-key jobs only: listing deploy keys needs the
+// administration permission at read level, adding or deleting one at
+// write level. It is an optional permission: a customer grants it to use
+// deploy-key rotation, and no other job's token carries it.
+func AdminScope(inst int64, repo, level string) Scope {
+	return Scope{inst, []string{repo}, map[string]string{"administration": level, "metadata": "read"}}
+}
+
 // Broker holds the app's signing key (through Signer) and hands out
 // installation tokens narrowed to one job's scope. It is the only component
 // that can authenticate as the app.

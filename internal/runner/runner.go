@@ -18,23 +18,44 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"sort"
 	"syscall"
 	"time"
 
+	"github.com/paymanprime/rotation_pqc/internal/hostkey"
 	"github.com/paymanprime/rotation_pqc/internal/logtap"
 	"github.com/paymanprime/rotation_pqc/internal/probe"
 )
 
 // Job is one unit of work from the control plane.
 type Job struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`             // probe, nginx-access, nginx-error, sshd-log
-	Target    string `json:"target,omitempty"` // host:port for probes
-	Path      string `json:"path,omitempty"`   // log file
-	Format    string `json:"format,omitempty"` // nginx log_format
-	MaxBytes  int64  `json:"max_bytes,omitempty"`
-	ServerSNI string `json:"sni,omitempty"`
-	Runner    string `json:"runner,omitempty"` // only this runner may take the job: a log is on one host
+	ID        string  `json:"id"`
+	Kind      string  `json:"kind"`             // probe, nginx-access, nginx-error, sshd-log, sshd-auth
+	Target    string  `json:"target,omitempty"` // host:port for probes
+	Path      string  `json:"path,omitempty"`   // log file
+	Format    string  `json:"format,omitempty"` // nginx log_format
+	MaxBytes  int64   `json:"max_bytes,omitempty"`
+	ServerSNI string  `json:"sni,omitempty"`
+	Runner    string  `json:"runner,omitempty"` // only this runner may take the job: a log is on one host
+	Cursor    *Cursor `json:"cursor,omitempty"` // read from here; nil reads the file's tail
+}
+
+// Cursor is a position in a log file, so that each canary window reads
+// only the lines written since the last one. Offset -1 asks only for the
+// current end, to start from.
+type Cursor struct {
+	Inode  uint64 `json:"inode"`
+	Offset int64  `json:"offset"`
+}
+
+// ClientSeen is one SSH client identity in a server's log: the user and
+// the key's fingerprint (or source address), with when it was first and
+// last seen in the lines read. No log line leaves the runner.
+type ClientSeen struct {
+	ID       string    `json:"id"`
+	First    time.Time `json:"first"`
+	Last     time.Time `json:"last"`
+	Sessions int       `json:"sessions"`
 }
 
 type Result struct {
@@ -43,6 +64,9 @@ type Result struct {
 	Error   string          `json:"error,omitempty"`
 	Probes  []probe.Result  `json:"probes,omitempty"`
 	Tally   *logtap.Tally   `json:"tally,omitempty"`
+	Clients []ClientSeen    `json:"clients,omitempty"`
+	Cursor  *Cursor         `json:"cursor,omitempty"`  // where the next read starts
+	Rotated bool            `json:"rotated,omitempty"` // the file was replaced since the cursor: read from its start
 	Raw     json.RawMessage `json:"-"`
 }
 
@@ -213,14 +237,22 @@ func (r *Runner) Run(ctx context.Context, j Job) Result {
 				cancel()
 			}
 		}
-	case "nginx-access", "nginx-error", "sshd-log":
+	case "nginx-access", "nginx-error", "sshd-log", "sshd-auth":
 		if err := r.Allow.PermitLog(j.Path); err != nil {
 			res.Refused = err.Error()
 			return res
 		}
-		lines, err := readTail(j.Path, j.MaxBytes)
+		lines, cur, rotated, err := readFrom(j.Path, j.Cursor, j.MaxBytes)
 		if err != nil {
 			res.Error = err.Error()
+			return res
+		}
+		res.Cursor, res.Rotated = cur, rotated
+		if j.Cursor != nil && j.Cursor.Offset < 0 {
+			return res // a mark: the position only
+		}
+		if j.Kind == "sshd-auth" {
+			res.Clients = clients(lines, time.Now())
 			return res
 		}
 		t := logtap.NewTally()
@@ -247,38 +279,109 @@ func (r *Runner) Run(ctx context.Context, j Job) Result {
 	return res
 }
 
-// readTail reads at most max bytes from the end of a file, whole lines only.
-// The last path element must not be a symbolic link: an allowed directory
-// may be writable by the service whose logs it holds, and a link planted
-// there must not lead the runner to another file.
-func readTail(path string, max int64) ([]string, error) {
+// clients aggregates the authenticated sessions in sshd's log lines by
+// client identity.
+func clients(lines []string, now time.Time) []ClientSeen {
+	by := map[string]*ClientSeen{}
+	for _, a := range hostkey.ParseAccepted(lines, now.Year(), now) {
+		c := by[a.ClientID()]
+		if c == nil {
+			c = &ClientSeen{ID: a.ClientID(), First: a.Time, Last: a.Time}
+			by[a.ClientID()] = c
+		}
+		c.Sessions++
+		if a.Time.Before(c.First) {
+			c.First = a.Time
+		}
+		if a.Time.After(c.Last) {
+			c.Last = a.Time
+		}
+	}
+	out := make([]ClientSeen, 0, len(by))
+	for _, c := range by {
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// readFrom reads whole lines from a cursor to the end of the file, at most
+// max bytes (the newest when there are more). With no cursor it reads the
+// tail. A file replaced since the cursor (another inode, or shorter than
+// the offset: log rotation) is read from its start. It returns the cursor
+// for the next read.
+func readFrom(path string, from *Cursor, max int64) ([]string, *Cursor, bool, error) {
 	if max <= 0 {
 		max = 64 << 20
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: not a regular file", path)
+		return nil, nil, false, fmt.Errorf("%s: not a regular file", path)
 	}
-	off := int64(0)
-	if st.Size() > max {
-		off = st.Size() - max
+	var ino uint64
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		ino = sys.Ino
 	}
-	f.Seek(off, io.SeekStart)
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	size := st.Size()
+	if from != nil && from.Offset < 0 {
+		return nil, &Cursor{Inode: ino, Offset: size}, false, nil
+	}
+	start, rotated := max64(0, size-max), false
+	partial := start > 0
+	if from != nil {
+		if from.Inode == ino && from.Offset <= size {
+			start, partial = from.Offset, false
+			if size-start > max {
+				start, partial = size-max, true
+			}
+		} else {
+			rotated, start, partial = true, max64(0, size-max), size > max
+		}
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, nil, false, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, size-start))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	// Only whole lines: a line still being written is read next time.
+	if i := bytes.LastIndexByte(data, '\n'); i >= 0 {
+		data = data[:i+1]
+	} else {
+		data = nil
+	}
+	next := &Cursor{Inode: ino, Offset: start + int64(len(data))}
 	var lines []string
-	first := off > 0
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
-		if first { // a partial line
-			first = false
+		if partial { // the first line may be cut
+			partial = false
 			continue
 		}
 		lines = append(lines, sc.Text())
 	}
-	return lines, sc.Err()
+	return lines, next, rotated, sc.Err()
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// readTail reads at most max bytes from the end of a file, whole lines
+// only. The last path element must not be a symbolic link: an allowed
+// directory may be writable by the service whose logs it holds, and a link
+// planted there must not lead the runner to another file.
+func readTail(path string, max int64) ([]string, error) {
+	lines, _, _, err := readFrom(path, nil, max)
+	return lines, err
 }

@@ -161,3 +161,16 @@ func TestMissingClass(t *testing.T) {
 	}
 	t.Logf("%s", d.Reason)
 }
+
+// TestObserveCounts: counts at once give the same ratio as one handshake
+// at a time.
+func TestObserveCounts(t *testing.T) {
+	a, b := NewSPRT(0.005, 0.01, 0.05, 0.1), NewSPRT(0.005, 0.01, 0.05, 0.1)
+	for i := 0; i < 500; i++ {
+		a.Observe(i%100 == 0)
+	}
+	b.ObserveCounts(500, 5)
+	if math.Abs(a.LLR()-b.LLR()) > 1e-9 || a.N != b.N || a.Failures != b.Failures {
+		t.Fatalf("%v %v", a.LLR(), b.LLR())
+	}
+}

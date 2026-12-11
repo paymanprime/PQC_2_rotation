@@ -25,6 +25,7 @@ import (
 	"github.com/paymanprime/rotation_pqc/internal/queue"
 	"github.com/paymanprime/rotation_pqc/internal/redact"
 	"github.com/paymanprime/rotation_pqc/internal/template"
+	"github.com/paymanprime/rotation_pqc/internal/tokenkey"
 	"github.com/paymanprime/rotation_pqc/internal/verify"
 )
 
@@ -41,7 +42,7 @@ type Input struct {
 
 type Finding struct {
 	FID     string     `json:"fid"`
-	Surface string     `json:"surface"` // cert, tls, ssh
+	Surface string     `json:"surface"` // cert, tls, ssh, token
 	Rule    string     `json:"rule"`
 	Client  string     `json:"client"`
 	File    string     `json:"file"`
@@ -123,7 +124,35 @@ func scanDir(dir string, in Input, res *Result) error {
 		return err
 	}
 	keyExchange(dir, in, res)
+	tokenKeys(dir, res)
 	return nil
+}
+
+// tokenKeys reports the token-signing keys published in JSON Web Key Sets:
+// weak ones to replace now, the rest to rotate on schedule. Rotation is a
+// staged procedure the board starts, not a pull request from the scan.
+func tokenKeys(dir string, res *Result) {
+	for _, f := range tokenkey.Collect(dir) {
+		b, _ := os.ReadFile(filepath.Join(dir, f.File))
+		line := 1
+		if i := strings.Index(string(b), `"`+f.Kid+`"`); f.Kid != "" && i >= 0 {
+			line += strings.Count(string(b[:i]), "\n")
+		}
+		cur := f.Kty
+		if f.Bits > 0 {
+			cur = fmt.Sprintf("%s %d", f.Kty, f.Bits)
+		}
+		if f.Alg != "" {
+			cur += " " + f.Alg
+		}
+		kid := f.Kid
+		if kid == "" {
+			kid = "(no kid)"
+		}
+		res.Findings = append(res.Findings, Finding{FID: "token:" + f.File + ":" + kid, Surface: "token", Rule: "token.key." + f.Status,
+			Client: "jwks", File: f.File, Line: line, Subject: "kid " + kid, Current: cur, Status: f.Status, Reason: f.Reason,
+			Check: "Rotate it from the Rollouts page: the schedule publishes the new key, switches signers at t0 + C and removes the old key at t1 + W + L + S."})
+	}
 }
 
 func certs(dir string, in Input, res *Result) error {

@@ -91,7 +91,8 @@ const (
 )
 
 // Kinds are the job kinds the worker runs.
-var Kinds = []string{"scan.repo", "scan.cloud", "pr.open", "evidence.close", "probe.endpoint", "tenant.purge"}
+var Kinds = []string{"scan.repo", "scan.cloud", "pr.open", "evidence.close", "probe.endpoint", "tenant.purge",
+	"canary.window", "rotation.stage", "deploykey.replace"}
 
 func (p *Platform) now() time.Time {
 	if p.Now != nil {
@@ -217,6 +218,9 @@ func (p *Platform) OnEvent(ctx context.Context, e ghapp.Event) error {
 		t, err := p.DB.InstallationTenant(ctx, ev.Installation.ID)
 		if err != nil {
 			return err
+		}
+		if strings.HasPrefix(ev.PullRequest.Head.Ref, "autopilot/rotation-") {
+			return p.rotationMerged(ctx, t, ev.PullRequest.Head.Ref, ev.PullRequest.Merged)
 		}
 		if !ev.PullRequest.Merged {
 			// Closed without merging: the finding stays on the queue and the
