@@ -279,7 +279,7 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
 th,td{text-align:left;padding:.55rem .75rem;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-size:.78rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);font-weight:600;background:#fafbfc}
-tr:last-child td{border-bottom:0}td.num{white-space:nowrap}
+tr:last-child td{border-bottom:0}td.num{white-space:nowrap}td{overflow-wrap:anywhere}td code{word-break:break-all}
 .b{display:inline-block;border-radius:999px;padding:.05rem .55rem;font-size:.8rem;font-weight:600;white-space:nowrap}
 .b.bad{color:var(--bad);background:var(--bad-bg)}.b.warn{color:var(--warn);background:var(--warn-bg)}
 .b.go{color:var(--go);background:var(--go-bg)}.b.done,.b.plain{color:var(--done);background:var(--done-bg)}
@@ -350,7 +350,7 @@ var findingPage = pageTemplate(`{{with .Content}}<p><a href="../">← Deadline q
 <label for="v">{{.Question}}</label><input type="text" id="v" name="value" placeholder="{{.Example}}" value="{{$.Content.Answered}}" required>
 <p><button>Save and scan again</button></p><p class="muted small">Paste the output of the command above. The answer is kept for this repository
 and every later scan of it uses it.</p></form></div>{{end}}
-{{with .C}}<h2>Proposed change <span class="b {{badge .Status}}">{{.Status}}</span></h2>
+{{with .C}}<h2>Change <span class="b {{badge .Status}}">{{.Status}}</span></h2>
 {{if eq .Status "unverified"}}<div class="card err">No lab run stands behind <code>{{.Template}}</code> on <code>{{.Server}}</code>, so this change cannot be opened as a pull request yet.
 {{if $.Content.Fact}}If the version is not the one the server runs, answer the question above.{{end}}</div>{{end}}
 <div class="card"><dl><dt>Template</dt><dd><code>{{.Template}}</code></dd>{{with .Server}}<dt>Server</dt><dd><code>{{.}}</code></dd>{{end}}
@@ -371,8 +371,8 @@ var awsPage = pageTemplate(`{{with .Content}}<p><a href="/t/{{$.Tenant}}/">← D
 <code>AWSCertificateManagerReadOnly</code>, <code>ElasticLoadBalancingReadOnly</code> and <code>CloudFrontReadOnlyAccess</code>.
 The first scan runs once the role exists, then once a day.</p>
 <pre>{{.Policy}}</pre>
-<p><form class="inline" method="post" action="{{.C.ID}}/scan"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>Scan now</button></form>
-<form class="inline" method="post" action="{{.C.ID}}/remove"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Stop scanning this account</button></form></p>{{end}}`)
+<p><form class="inline" method="post" action="/t/{{$.Tenant}}/aws/{{.C.ID}}/scan"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>Scan now</button></form>
+<form class="inline" method="post" action="/t/{{$.Tenant}}/aws/{{.C.ID}}/remove"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Stop scanning this account</button></form></p>{{end}}`)
 
 var errorPage = pageTemplate(`<div class="card err">{{.Content}}</div><p><a href="./">Back</a></p>`)
 
