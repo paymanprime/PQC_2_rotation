@@ -70,6 +70,11 @@ func (d *DB) PurgeTenant(ctx context.Context, tenant string) (bool, error) {
 			return nil // installed again: keep everything
 		}
 		for _, q := range []string{
+			// Stage 3 first: canaries name changes, rotations and deploy
+			// keys name repositories.
+			`DELETE FROM canary_decision`, `DELETE FROM canary_window`, `DELETE FROM canary`,
+			`DELETE FROM rotation_client`, `DELETE FROM rotation`, `DELETE FROM deploy_key`,
+			`DELETE FROM runner`, `DELETE FROM enrolment_token`,
 			`DELETE FROM evidence`, `DELETE FROM change`, `DELETE FROM finding`, `DELETE FROM repo_fact`,
 			`DELETE FROM repository`, `DELETE FROM aws_connection`, `DELETE FROM membership`,
 		} {

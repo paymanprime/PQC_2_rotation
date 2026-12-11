@@ -144,6 +144,8 @@ In the repository's settings:
    | `staging` | `GITHUB_APP_ID`, `GITHUB_CLIENT_ID` | the staging App's IDs ([`app-setup.md`](../deploy/runbooks/app-setup.md)) |
    | `production` | `APP_DOMAIN` | `app.check.example.com` (Stage 2) |
    | `production` | `GITHUB_APP_ID`, `GITHUB_CLIENT_ID` | the production App's IDs |
+   | `staging` | `RUNNER_DOMAIN` | `runner.staging.check.example.com` (Stage 3) |
+   | `production` | `RUNNER_DOMAIN` | `runner.check.example.com` (Stage 3) |
    | `release` | `AWS_RELEASE_ROLE_ARN` | `release-signer` role ARN (production) |
    | repository | `RELEASE_ENABLED` | `true` once `keys/release-mldsa65.der` is committed |
 
@@ -155,7 +157,9 @@ In the repository's settings:
    `python`, `rootstore`, the five `terraform` jobs, `image`) and signed
    commits. With more than one engineer, require one review. From Stage 2
    also `lab`, `lab-matrix` and the two new `terraform` jobs (`stage2`,
-   `lab`).
+   `lab`). From Stage 3 also `fuzz`, `helm` and `terraform (stage3)`.
+   The monthly rehearsal workflow opens pull requests with the new lab
+   runs, which point 3 allows.
 
 ## 7. First deploy
 
@@ -176,7 +180,7 @@ through DNS and the load balancer comes up. Afterwards:
 - The GitHub App stays at no tasks until its secrets and key are in place:
   follow [`app-setup.md`](../deploy/runbooks/app-setup.md), then deploy
   again.
-- `terraform output` in `deploy/terraform/stage2` shows the egress
+- `terraform output` in `deploy/terraform/stage3` shows the egress
   addresses, the IPv6 prefix and the reverse name, which the about page also
   shows, and the sweep bucket.
 - SES starts in the sandbox: request production access

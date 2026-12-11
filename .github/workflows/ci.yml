@@ -99,6 +99,52 @@ jobs:
           name: lab-runs
           path: runs/*.json
 
+  # Stage 3 fuzz targets: the parsers of attacker-controlled bytes (archive
+  # extraction, the downgrade intermediary's ClientHello rewrite, the
+  # configuration collectors and edits, the log taps), a minute each on
+  # every change. Longer runs happen by hand before a release.
+  fuzz:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { pkg: ./internal/fetch, fn: FuzzExtract }
+          - { pkg: ./internal/lab, fn: FuzzRewriteClientHello }
+          - { pkg: ./internal/hostkey, fn: FuzzHostKey }
+          - { pkg: ./internal/logtap, fn: FuzzTaps }
+          - { pkg: ./internal/kex, fn: FuzzParseNginx }
+          - { pkg: ./internal/kex, fn: FuzzOtherStacks }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+      - run: go test -run '^$' -fuzz '^${{ matrix.target.fn }}$' -fuzztime 60s ${{ matrix.target.pkg }}
+
+  # The customer-side runner's Helm chart: lint it, and render it with the
+  # values the board's install command sets.
+  helm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - run: helm lint --strict deploy/helm/autopilot-runner
+      - name: Render as the board's install command does
+        run: |
+          printf -- '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n' > ca.pem
+          helm template autopilot-runner deploy/helm/autopilot-runner \
+            --set controlPlane.url=https://runner.example.com --set-file controlPlane.caPEM=ca.pem \
+            --set 'allow.probe={*.internal.example.com:443}' \
+            --set 'allow.logs={/var/log/nginx/access.log,/var/log/nginx/error.log}' > rendered.yaml
+          grep -q 'readOnlyRootFilesystem: true' rendered.yaml
+          grep -q '"logs": \["/var/log/nginx/access.log","/var/log/nginx/error.log"\]' rendered.yaml
+          ! grep -q 'hostPath' rendered.yaml
+
   python:
     runs-on: ubuntu-24.04
     steps:
@@ -134,7 +180,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir: [org, bootstrap, images, stage0, stage1, stage2, lab]
+        dir: [org, bootstrap, images, stage0, stage1, stage2, stage3, lab]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -155,9 +201,9 @@ jobs:
           persist-credentials: false
       - name: RDS certificate bundle
         run: scripts/rds-ca.sh fetch
-      - name: Build the six images
+      - name: Build the seven images
         run: |
-          for t in selfcheck alerts migrate sweep app scan; do
+          for t in selfcheck alerts migrate sweep app scan runner; do
             docker build --target "$t" --build-arg REVISION=${{ github.sha }} -t "$t:ci" .
           done
       - name: The self-check starts, serves the form and refuses an internal name
@@ -179,6 +225,14 @@ jobs:
           # the scan task without its links.
           if docker run --rm --read-only --cap-drop ALL app:ci web > app.log 2>&1; then echo "app ran without configuration"; exit 1; fi
           grep -q 'DATABASE_URL\|SESSION_KEY\|required' app.log
+          if docker run --rm --read-only --cap-drop ALL app:ci runner-control > rc.log 2>&1; then echo "runner control ran without configuration"; exit 1; fi
+          grep -q 'RUNNER_CA_KMS_KEY\|DATABASE_URL\|required' rc.log
+          # The runner reports its version, refuses to run without its
+          # configuration, and has no shell.
+          test "$(docker run --rm --read-only --cap-drop ALL runner:ci version)" = "${{ github.sha }}"
+          if docker run --rm --read-only --cap-drop ALL --network none runner:ci run > runner.log 2>&1; then echo "runner ran without configuration"; exit 1; fi
+          cat runner.log
+          docker run --rm --entrypoint /bin/sh runner:ci -c true 2>/dev/null && { echo "the runner image has a shell"; exit 1; } || true
           if docker run --rm --read-only --cap-drop ALL --network none scan:ci > scan.log 2>&1; then echo "scan ran without links"; exit 1; fi
           grep -q 'SCAN_NOW' scan.log
           docker run --rm --entrypoint /bin/sh scan:ci -c true 2>/dev/null && { echo "the scan image has a shell"; exit 1; } || true

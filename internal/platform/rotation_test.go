@@ -405,3 +405,59 @@ func TestDeployKeyReplacement(t *testing.T) {
 		t.Fatalf("inventory after: %+v", ks)
 	}
 }
+
+// TestPurgeStage3: thirty days after the App is uninstalled, a tenant's
+// canaries, decisions, rotations, client sightings, deploy keys, runners
+// and enrolment tokens go with the rest.
+func TestPurgeStage3(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	CanaryPoll, CanaryPatience = time.Hour, 2*time.Hour
+	t.Cleanup(func() { CanaryPoll, CanaryPatience = 15*time.Second, 4*time.Minute })
+	e.gh.PushHuman("acme/infra", "main", "ssh/sshd_config", sshdConfig)
+	ta, ch := e.openNginxChange()
+	l := logs{t.TempDir()}
+	for _, n := range []string{"c.log", "b.log", "auth.log"} {
+		l.add(n, "")
+	}
+	e.db.RunnerEnrolled(ctx, ta, "runner-x", "1", time.Now().Add(time.Hour))
+	e.db.NewEnrolmentToken(ctx, ta, time.Hour)
+	fr := &fakeRunner{id: "runner-x", tenant: ta, st: RunnerStore{DB: e.db}, r: &runner.Runner{Allow: runner.Allow{Logs: []string{l.dir + "/*"}}}}
+	spec := DefaultCanary()
+	spec.Window = 0
+	spec.Steps = []CanaryStep{{Name: "one", Canary: CanaryArm{Runner: "runner-x", Access: l.path("c.log"), Format: TapFormat},
+		Control: &CanaryArm{Runner: "runner-x", Access: l.path("b.log"), Format: TapFormat}}}
+	cid, _ := e.p.StartCanary(ctx, ta, ch.ID, spec, "alice")
+	e.runAll()
+	for i := 0; i < 3; i++ { // the mark and two windows
+		l.add("c.log", access(5, "X25519MLKEM768", "curl/8.5.0"))
+		l.add("b.log", access(5, "X25519", "curl/8.5.0"))
+		fr.drain(t)
+		e.advance("canary.window")
+		e.runAll()
+		e.advance("canary.window")
+		e.runAll()
+	}
+	e.db.AddCanaryDecision(ctx, ta, store.CanaryDecision{ChangeID: ch.ID, CanaryID: cid, Action: "promote", Reason: "test", Totals: []byte("{}")})
+	rid, _ := e.p.StartHostKeyRotation(ctx, ta, "acme/infra", HostKeySpec{Config: "ssh/sshd_config", OldKey: "/a", NewKey: "/b", Runner: "runner-x", Log: l.path("auth.log")}, "alice")
+	e.db.SeeClients(ctx, ta, rid, time.Now(), []store.ClientSeen{{ID: "u SHA256:x", First: time.Now(), Last: time.Now()}})
+	e.db.SetDeployKeys(ctx, ta, 70, []store.DeployKey{{KeyID: 1, Title: "k", KeyType: "ssh-rsa", Bits: 1024, Status: "replace-now", Reason: "r"}})
+	count := func() int {
+		n := 0
+		e.pg.Owner.QueryRow(`SELECT (SELECT count(*) FROM canary) + (SELECT count(*) FROM canary_window) + (SELECT count(*) FROM canary_decision) +
+			(SELECT count(*) FROM rotation) + (SELECT count(*) FROM rotation_client) + (SELECT count(*) FROM deploy_key) +
+			(SELECT count(*) FROM runner) + (SELECT count(*) FROM enrolment_token) + (SELECT count(*) FROM job WHERE tenant_id = $1)`, ta).Scan(&n)
+		return n
+	}
+	if n := count(); n < 10 {
+		t.Fatalf("only %d rows to purge", n)
+	}
+	e.hook("installation", "del-a", map[string]any{"action": "deleted", "installation": map[string]any{"id": 7, "account": map[string]any{"id": 70, "login": "acme"}}})
+	e.advance("tenant.purge")
+	e.runAll()
+	var tenants int
+	e.pg.Owner.QueryRow(`SELECT count(*) FROM tenant WHERE id = $1`, ta).Scan(&tenants)
+	if n := count(); n != 0 || tenants != 0 {
+		t.Fatalf("after the purge: %d Stage 3 rows, %d tenant rows", n, tenants)
+	}
+}

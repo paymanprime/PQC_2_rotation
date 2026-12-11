@@ -8,6 +8,7 @@ root=$(cd "$here/../.." && pwd)
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 mkdir "$w/dist"
 (cd "$root" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.1.0" -o "$w/dist/autopilot-v0.1.0-linux-amd64" ./cmd/autopilot)
+(cd "$root" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.1.0" -o "$w/dist/autopilot-runner-v0.1.0-linux-amd64" ./cmd/runner)
 echo '{"bomFormat":"CycloneDX"}' > "$w/dist/autopilot-v0.1.0-sbom.cdx.json"
 (cd "$w/dist" && sha256sum autopilot-* > SHA256SUMS)
 python3 -I - "$w" <<'PY'
@@ -25,7 +26,9 @@ for name in ("release", "other"):
         print(f"public key {len(pub)} bytes DER, signature {len(sig)} bytes")
 PY
 v() { key=$1; shift; python3 -I "$here/verify_release.py" "$w/$key" "$w/dist/SHA256SUMS" "$w/dist/SHA256SUMS.mldsa65" "$@"; }
-v release-mldsa65.der "$w"/dist/autopilot-v0.1.0-linux-amd64 "$w"/dist/autopilot-v0.1.0-sbom.cdx.json
+v release-mldsa65.der "$w"/dist/autopilot-v0.1.0-linux-amd64 "$w"/dist/autopilot-runner-v0.1.0-linux-amd64 "$w"/dist/autopilot-v0.1.0-sbom.cdx.json
+[ "$("$w"/dist/autopilot-runner-v0.1.0-linux-amd64 version)" = v0.1.0 ] || { echo "FAIL: the runner does not report its version"; exit 1; }
+echo "runner reports its version: ok"
 if v other-mldsa65.der "$w"/dist/autopilot-v0.1.0-linux-amd64 >/dev/null; then echo "FAIL: wrong key accepted"; exit 1; fi
 echo "wrong key rejected: ok"
 cp "$w/dist/autopilot-v0.1.0-sbom.cdx.json" "$w/sbom.orig"

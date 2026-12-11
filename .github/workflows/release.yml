@@ -1,8 +1,11 @@
 # Releases of the command-line tool design partners run on their own
-# machines (Stage 1 plan, Section 9.4). On a version tag, after a person
-# approves the "release" environment: test, build for five platforms, sign
-# SHA256SUMS with the ML-DSA-65 key in KMS and with Sigstore, check both
-# signatures and every checksum as a user would, and only then publish.
+# machines (Stage 1 plan, Section 9.4), and from Stage 3 of the runner they
+# run in their networks. On a version tag, after a person approves the
+# "release" environment: test, build for five platforms (the runner for
+# Linux), sign SHA256SUMS with the ML-DSA-65 key in KMS and with Sigstore,
+# check both signatures and every checksum as a user would, push the
+# runner's image to the GitHub Container Registry and sign it, and only
+# then publish.
 #
 # Nothing runs until the repository variable RELEASE_ENABLED is "true" and
 # AWS_RELEASE_ROLE_ARN names the role deploy/terraform/images creates.
@@ -23,6 +26,7 @@ jobs:
     environment: release # a person approves every release; only v* tags may use it
     permissions:
       contents: write # create the release
+      packages: write # the runner's image
       id-token: write # Sigstore keyless signing, and the role that may use the KMS key
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,13 +57,30 @@ jobs:
           # The key that signed must be the one published in the repository.
           cmp keys/release-mldsa65.der "$RUNNER_TEMP/kms.der"
           python3 -I scripts/release/verify_release.py keys/release-mldsa65.der dist/SHA256SUMS dist/SHA256SUMS.mldsa65 dist/autopilot-*
+          test "$(dist/autopilot-runner-"$GITHUB_REF_NAME"-linux-amd64 version)" = "$GITHUB_REF_NAME"
           cosign verify-blob --bundle dist/SHA256SUMS.sigstore.json \
             --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com dist/SHA256SUMS
+      # The runner's image, by digest: customers pin the chart to it
+      # (deploy/helm/autopilot-runner, image.digest) after checking the
+      # signature with cosign verify and this workflow's identity.
+      - name: Runner image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/autopilot-runner"
+          tag="${GITHUB_REF_NAME#v}"
+          docker build --target runner --build-arg REVISION="$GITHUB_REF_NAME" -t "$image:$tag" .
+          docker push -q "$image:$tag"
+          ref="$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$tag")"
+          cosign sign --yes "$ref"
+          echo "$ref" > "$RUNNER_TEMP/runner-image.txt"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           awk -v v="## $GITHUB_REF_NAME" '$0 ~ "^## " { p = (index($0, v) == 1) } p' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           test -s "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no section for $GITHUB_REF_NAME"; exit 1; }
+          printf '\nRunner image: `%s` (signed by this workflow; `cosign verify` it before installing).\n' "$(cat "$RUNNER_TEMP/runner-image.txt")" >> "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

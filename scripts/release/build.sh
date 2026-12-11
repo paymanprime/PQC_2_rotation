@@ -1,6 +1,7 @@
 #!/bin/sh
 # Release build, run by the release workflow on a version tag. Produces the
-# command-line tool for five platforms, an SBOM, SHA256SUMS over all of
+# command-line tool for five platforms, the customer-side runner for Linux
+# (amd64 and arm64), an SBOM, SHA256SUMS over all of
 # them, an ML-DSA-65 signature over SHA256SUMS made by an AWS KMS key that
 # never leaves KMS, and a Sigstore bundle for SHA256SUMS tied to the release
 # workflow's identity.
@@ -15,6 +16,10 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; d
   os=${target%/*}; arch=${target#*/}; ext=; [ "$os" = windows ] && ext=.exe
   CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=true \
     -ldflags "-s -w -X main.version=$VERSION" -o "dist/autopilot-$VERSION-$os-$arch$ext" ./cmd/autopilot
+done
+for arch in amd64 arm64; do
+  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -buildvcs=true \
+    -ldflags "-s -w -X main.version=$VERSION" -o "dist/autopilot-runner-$VERSION-linux-$arch" ./cmd/runner
 done
 go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -main cmd/autopilot -json \
   -output "dist/autopilot-$VERSION-sbom.cdx.json" .

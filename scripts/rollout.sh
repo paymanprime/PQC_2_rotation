@@ -11,17 +11,20 @@
 # runs new code against a database without its tables. From Stage 2 this
 # includes the App's web and worker services, which also stay at no tasks
 # until an operator has put the GitHub secrets and imported the App's key
-# (deploy/runbooks/app-setup.md); the deploy says so and succeeds.
+# (deploy/runbooks/app-setup.md); the deploy says so and succeeds. From
+# Stage 3 the runner-control service follows the App: it runs the App's
+# image and starts with it.
 #
 # Usage, from the repository root with AWS credentials for the account:
 #   scripts/rollout.sh env/staging.tfvars [more tfvars...]
 # Environment: STATE_BUCKET, IMAGE, ALERTS_IMAGE, MIGRATE_IMAGE, SWEEP_IMAGE,
 # APP_IMAGE, SCAN_IMAGE (all by digest), and any TF_VAR_* the variables need
-# (domain, zone_id, app_domain, github_app_id, github_client_id...).
+# (domain, zone_id, app_domain, github_app_id, github_client_id,
+# runner_domain...).
 set -eu
 : "${STATE_BUCKET:?}" "${IMAGE:?}" "${ALERTS_IMAGE:?}" "${MIGRATE_IMAGE:?}" "${SWEEP_IMAGE:?}" "${APP_IMAGE:?}" "${SCAN_IMAGE:?}"
 [ $# -ge 1 ] || { echo "usage: $0 VARFILE..." >&2; exit 2; }
-tf() { terraform -chdir=deploy/terraform/stage2 "$@"; }
+tf() { terraform -chdir=deploy/terraform/stage3 "$@"; }
 tf init -input=false -backend-config="bucket=$STATE_BUCKET" -backend-config="key=selfcheck/terraform.tfstate"
 varfiles=""
 for f in "$@"; do varfiles="$varfiles -var-file=$f"; done
@@ -34,9 +37,10 @@ running() {
   aws ecs describe-task-definition --task-definition "$td" --query 'taskDefinition.containerDefinitions[0].image' --output text
 }
 
-apply() { # selfcheck_image alerts_image alerts_tasks app_image [app_tasks]
+apply() { # selfcheck_image alerts_image alerts_tasks app_image [app_tasks [runner_tasks]]
   app_tasks=""
   [ -z "${5:-}" ] || app_tasks="-var app_tasks=$5"
+  [ -z "${6:-}" ] || app_tasks="$app_tasks -var runner_tasks=$6"
   # shellcheck disable=SC2086 # varfiles and app_tasks are lists of flags
   tf apply -input=false -auto-approve $varfiles \
     -var "image=$1" -var "alerts_image=$2" -var "alerts_tasks=$3" \
@@ -45,20 +49,24 @@ apply() { # selfcheck_image alerts_image alerts_tasks app_image [app_tasks]
 }
 
 cluster=$(tf output -raw cluster_name 2>/dev/null || true)
-cur_app="" cur_alerts="" cur_web=""
+cur_app="" cur_alerts="" cur_web="" cur_runner=""
 if [ -n "$cluster" ]; then
   cur_app=$(running "$cluster" selfcheck)
   cur_alerts=$(running "$cluster" alerts)
   cur_web=$(running "$cluster" autopilot-web)
+  cur_runner=$(running "$cluster" autopilot-runner-control)
 fi
 # The App keeps its tasks only if it already runs; otherwise it waits for
-# step 3 and for its secrets.
+# step 3 and for its secrets. Runner control likewise: the image it would
+# run in step 1 may predate its mode.
 web_tasks=0
 [ -z "$cur_web" ] || web_tasks=""
+runner_tasks=0
+[ -z "$cur_runner" ] || runner_tasks=""
 if [ -n "$cur_alerts" ]; then
-  apply "${cur_app:-$IMAGE}" "$cur_alerts" 1 "${cur_web:-$APP_IMAGE}" $web_tasks
+  apply "${cur_app:-$IMAGE}" "$cur_alerts" 1 "${cur_web:-$APP_IMAGE}" "$web_tasks" "$runner_tasks"
 else
-  apply "${cur_app:-$IMAGE}" "$ALERTS_IMAGE" 0 "${cur_web:-$APP_IMAGE}" 0
+  apply "${cur_app:-$IMAGE}" "$ALERTS_IMAGE" 0 "${cur_web:-$APP_IMAGE}" 0 0
 fi
 echo "step 1 done: infrastructure applied; services on ${cur_app:-$IMAGE}"
 
@@ -88,9 +96,9 @@ state=$(aws kms describe-key --key-id "$(tf output -raw github_app_key)" --query
 services="selfcheck alerts"
 if [ "$ready" = yes ]; then
   apply "$IMAGE" "$ALERTS_IMAGE" 1 "$APP_IMAGE"
-  services="$services autopilot-web autopilot-worker"
+  services="$services autopilot-web autopilot-worker autopilot-runner-control"
 else
-  apply "$IMAGE" "$ALERTS_IMAGE" 1 "$APP_IMAGE" 0
+  apply "$IMAGE" "$ALERTS_IMAGE" 1 "$APP_IMAGE" 0 0
   echo "the App stays at no tasks until the steps in deploy/runbooks/app-setup.md are done; then deploy again" >&2
 fi
 # shellcheck disable=SC2086 # services is a list

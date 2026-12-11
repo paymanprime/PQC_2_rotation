@@ -8,6 +8,8 @@
 #   terraform apply -var twin_domain=twin.lab.example.com -var zone_id=<lab zone>
 #
 # Then, on the host (Session Manager), deploy/lab/README.md runs the matrix.
+# From Stage 3 the host also runs the monthly rollback rehearsal on its own
+# schedule (rehearsal, below), and keeps the runs in the rehearsal bucket.
 
 terraform {
   required_version = ">= 1.11"
@@ -23,7 +25,7 @@ terraform {
 
 provider "aws" {
   region = "us-east-1"
-  default_tags { tags = { service = "autopilot-lab", stage = "2" } }
+  default_tags { tags = { service = "autopilot-lab", stage = "3" } }
 }
 
 variable "env" {
@@ -56,6 +58,14 @@ variable "gvisor_release" {
   type    = string
   default = "20251201" # pinned; the bootstrap checks the published SHA-512
 }
+
+variable "repo_url" {
+  description = "The repository the host checks out to build the lab image (public: the host holds no credentials)"
+  type        = string
+  default     = "https://github.com/paymanprime/rotation_pqc.git"
+}
+
+data "aws_caller_identity" "me" {}
 
 data "aws_availability_zones" "up" { state = "available" }
 
@@ -158,11 +168,98 @@ resource "aws_instance" "lab" {
     /usr/local/bin/runsc install
     systemctl enable --now docker
     usermod -aG docker ssm-user || true
+    git clone --quiet ${var.repo_url} /opt/autopilot
   SH
   tags = { Name = "autopilot-lab-${var.env}" }
 }
 
 output "lab_host" { value = aws_instance.lab.id }
+
+# S3.8: the monthly rollback rehearsal. On the first Tuesday of each month
+# at 02:00 UTC, EventBridge Scheduler sends one Session Manager command to
+# the lab host: deploy/lab/rehearse.sh builds the lab image from the
+# checkout and runs every template with -where lab. The runs go to a dated
+# directory on the host and to this bucket; a person reviews and commits
+# them (deploy/lab/README.md).
+resource "aws_s3_bucket" "rehearsal" {
+  bucket = "autopilot-lab-rehearsal-${var.env}-${data.aws_caller_identity.me.account_id}"
+}
+
+resource "aws_s3_bucket_public_access_block" "rehearsal" {
+  bucket                  = aws_s3_bucket.rehearsal.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "rehearsal" {
+  bucket = aws_s3_bucket.rehearsal.id
+  rule { object_ownership = "BucketOwnerEnforced" }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "rehearsal" {
+  bucket = aws_s3_bucket.rehearsal.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
+  }
+}
+
+resource "aws_iam_role_policy" "lab_rehearsal_results" {
+  name = "rehearsal-results"
+  role = aws_iam_role.lab_host.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "s3:PutObject", Resource = "${aws_s3_bucket.rehearsal.arn}/rehearsal/*" }]
+  })
+}
+
+resource "aws_iam_role" "rehearsal_scheduler" {
+  name = "autopilot-rehearsal-scheduler-${var.env}"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow", Principal = { Service = "scheduler.amazonaws.com" }, Action = "sts:AssumeRole"
+      Condition = { StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.me.account_id } }
+    }]
+  })
+}
+
+# The scheduler may send one document to one instance, and nothing else.
+resource "aws_iam_role_policy" "rehearsal_scheduler" {
+  name = "send-the-rehearsal"
+  role = aws_iam_role.rehearsal_scheduler.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "ssm:SendCommand"
+      Resource = ["arn:aws:ssm:us-east-1::document/AWS-RunShellScript", aws_instance.lab.arn]
+    }]
+  })
+}
+
+resource "aws_scheduler_schedule" "rehearsal" {
+  name                         = "autopilot-rehearsal-${var.env}"
+  schedule_expression          = "cron(0 2 ? * TUE#1 *)"
+  schedule_expression_timezone = "UTC"
+  flexible_time_window { mode = "OFF" }
+  target {
+    arn      = "arn:aws:scheduler:::aws-sdk:ssm:sendCommand"
+    role_arn = aws_iam_role.rehearsal_scheduler.arn
+    input = jsonencode({
+      DocumentName = "AWS-RunShellScript"
+      InstanceIds  = [aws_instance.lab.id]
+      Comment      = "Monthly rollback rehearsal"
+      Parameters = {
+        commands         = ["/opt/autopilot/deploy/lab/rehearse.sh /opt/autopilot ${aws_s3_bucket.rehearsal.id}"]
+        executionTimeout = ["3600"]
+      }
+    })
+  }
+}
+
+output "rehearsal_bucket" { value = aws_s3_bucket.rehearsal.id }
 
 # The policy twin: one ALB, one HTTPS listener per security policy, each
 # answering with a fixed response. The matrix runs every peer against

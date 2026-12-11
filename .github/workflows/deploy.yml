@@ -1,7 +1,8 @@
 # Build once, deploy the same images by digest to staging and then, after a
 # person approves, to production (Stage 0 plan, Section 13; Stage 1 plan,
 # Section 12.2: migrations between two applies; Stage 2: six images, with
-# the GitHub App's web and worker services and its scan sandbox).
+# the GitHub App's web and worker services and its scan sandbox; Stage 3:
+# runner control, from the App's image).
 #
 # Nothing runs until the AWS accounts exist and the repository variable
 # DEPLOY_ENABLED is "true"; docs/bootstrap-aws.md lists every variable this
@@ -162,6 +163,7 @@ jobs:
           app-domain: ${{ vars.APP_DOMAIN }}
           github-app-id: ${{ vars.GITHUB_APP_ID }}
           github-client-id: ${{ vars.GITHUB_CLIENT_ID }}
+          runner-domain: ${{ vars.RUNNER_DOMAIN }}
 
   production:
     needs: [image, staging]
@@ -194,3 +196,4 @@ jobs:
           app-domain: ${{ vars.APP_DOMAIN }}
           github-app-id: ${{ vars.GITHUB_APP_ID }}
           github-client-id: ${{ vars.GITHUB_CLIENT_ID }}
+          runner-domain: ${{ vars.RUNNER_DOMAIN }}

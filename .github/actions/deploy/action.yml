@@ -32,7 +32,7 @@ inputs:
     description: Terraform state bucket of this account
     required: true
   var-files:
-    description: Space-separated tfvars files, relative to deploy/terraform/stage2
+    description: Space-separated tfvars files, relative to deploy/terraform/stage3
     required: true
   domain:
     required: true
@@ -53,6 +53,9 @@ inputs:
   github-app-id:
     required: true
   github-client-id:
+    required: true
+  runner-domain:
+    description: The name runners connect to
     required: true
 runs:
   using: composite
@@ -97,6 +100,7 @@ runs:
         TF_VAR_app_domain: ${{ inputs.app-domain }}
         TF_VAR_github_app_id: ${{ inputs.github-app-id }}
         TF_VAR_github_client_id: ${{ inputs.github-client-id }}
+        TF_VAR_runner_domain: ${{ inputs.runner-domain }}
         TF_VAR_zone_id: ${{ inputs.zone-id }}
         TF_VAR_alert_email: ${{ inputs.alert-email }}
         TF_VAR_abuse_email: ${{ inputs.abuse-email }}

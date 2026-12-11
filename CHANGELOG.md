@@ -1,7 +1,22 @@
 # Changelog
 
-Releases of the `autopilot` command-line tool. The release workflow
-publishes the section whose heading matches the tag.
+Releases of the `autopilot` command-line tool and, from Stage 3, of the
+customer-side runner. The release workflow publishes the section whose
+heading matches the tag.
+
+## v0.3.0 (planned: Stage 3, M6)
+
+The customer-side runner, for canaries and host-key rotation.
+
+- `autopilot-runner` for Linux (amd64, arm64), and its image
+  `ghcr.io/paymanprime/autopilot-runner` by digest, signed by the release
+  workflow; the Helm chart is `deploy/helm/autopilot-runner`.
+- Outbound only: it connects to the runner endpoint with an ML-DSA-65
+  certificate from our CA, over TLS 1.3 with X25519MLKEM768, and never
+  listens on a port.
+- It probes only the endpoints and reads only the logs its allow-list
+  names, refuses cloud metadata addresses, and sends back counts and SSH
+  client identities, never log lines.
 
 ## v0.1.0 (planned: 13 January 2027)
 

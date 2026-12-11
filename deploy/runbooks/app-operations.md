@@ -47,6 +47,64 @@ working (many worker restarts) or something else is signing.
 CloudTrail's `kms:Sign` events name the caller; anything but the worker role
 is an incident: disable the key, rotate it (`app-key.md`, rotation).
 
+## autopilot-app-key-signs, from Stage 3
+
+Runner control signs too: each runner enrolment and renewal (a runner
+renews when a third of its 30-day certificate is left) and the service's
+own certificate are KMS Sign calls with the runner CA key. In CloudTrail
+they come from the `autopilot-runner-control-<env>` role with the runner
+CA's key; anything else signing with that key is an incident.
+
+## Runner control (Stage 3)
+
+Runners connect out to `RUNNER_DOMAIN` (a network load balancer passing TCP
+to the `autopilot-runner-control` service, which ends TLS itself).
+
+- **A runner shows "never" or an old "last seen" on the Runners page.** It
+  polls every few seconds when it can reach us. On the customer's side:
+  `kubectl logs deploy/autopilot-runner` (or the service's journal) shows
+  `started` with its allow-list, or the error. A 401 means its certificate
+  was revoked or replaced: enrol it again with a new token.
+- **A runner's certificate expires.** Runners renew when a third of the
+  lifetime is left; one that was off for more than 20 days needs a new
+  enrolment token.
+- **Revoking.** The Runners page revokes a runner at once: the next request
+  with its certificate gets 401. Revocation is per runner, not per
+  certificate.
+- **The runner CA.** Its ML-DSA-65 key is in KMS (`terraform output
+  runner_ca_key`) and never leaves it. The CA certificate is created once,
+  stored in the database, and served at `/runner-ca.pem`; runners pin it.
+  Replacing the key means a new CA: every runner must enrol again, so do it
+  only after a compromise, with the customers told first.
+- **Runner control will not start.** Its log says why: `RUNNER_CA_KMS_KEY`
+  unset, or a stored CA made by another key (the service refuses to serve a
+  CA whose key it cannot use).
+
+## A canary or rotation looks stuck
+
+- **Canary "watching" with no windows.** The runner has not answered: the
+  canary page lists missed windows, and an hour of silence stops the
+  canary with a note. Check the runner (above) and that the logs are in
+  its allow-list; then start a new canary from the finding.
+- **Host-key rotation waiting at stage 2.** The rotation page lists the
+  clients not seen since stage 1. They connect rarely, or never learn keys
+  (CI jobs with a pinned known-hosts file). The customer updates them or
+  forces the removal, which lists them in the pull request.
+- **Token-key rotation refuses a step.** That is the schedule: the page
+  shows t1 and t2. Do not edit the plan in the database to go faster.
+- **Deploy-key replacement stopped.** The note says the App lacks the
+  administration permission, or GitHub refused the key (already in use on
+  another repository).
+
+## The monthly rehearsal failed
+
+The rehearsal workflow's pull request says which side failed. Read the
+failing run: a V8 failure means the template's rollback no longer restores
+the baseline, and merging the run withdraws the template (no new pull
+requests offer it) until it is fixed. An error before any run was written
+(a server that did not start) withdraws nothing by itself, but the runs age
+out after 35 days: fix the lab and run the workflow again by hand.
+
 ## A customer asks for their data to be deleted
 
 Uninstalling the App deletes it 30 days later. To delete it now:

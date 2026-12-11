@@ -1,9 +1,9 @@
 image:
-  repository: ghcr.io/example/autopilot-runner
-  tag: "1.5.0"
-  digest: ""            # set to the signed release's digest; the chart prefers it to the tag
+  repository: ghcr.io/paymanprime/autopilot-runner   # published by the release workflow
+  tag: "0.3.0"
+  digest: ""            # set to the signed release's digest (release notes); the chart prefers it to the tag
 controlPlane:
-  url: https://runner.example-autopilot.com
+  url: https://runner.check.example.com   # the board's install command sets it
   caPEM: ""             # the runner CA certificate, published with each release
 enrolment:
   tokenSecret: autopilot-enrolment   # Secret with key "token"; used once, then delete it
