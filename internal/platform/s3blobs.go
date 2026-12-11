@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/paymanprime/rotation_pqc/internal/awsconn"
+	"github.com/paymanprime/rotation_pqc/internal/awssig"
 )
 
 // S3Blobs keeps a change's new file contents under blobs/ in the scan
@@ -27,7 +28,7 @@ func (s *S3Blobs) url(ctx context.Context, method, key string) string {
 		return s.URL(method, key, time.Minute)
 	}
 	c, _ := s.AWS.Credentials(ctx)
-	return awsconn.Presign(c, method, s.Region, s.Bucket, key, time.Minute, time.Now())
+	return awssig.Presign(c, method, s.Region, s.Bucket, key, time.Minute, time.Now())
 }
 
 func (s *S3Blobs) Put(ctx context.Context, key string, b []byte) error {

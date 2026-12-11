@@ -93,7 +93,7 @@ func (c *Client) AssumeRole(ctx context.Context, region, roleARN, externalID, se
 	if k.AccessKeyID == "" {
 		return Credentials{}, fmt.Errorf("AssumeRole returned no credentials")
 	}
-	return Credentials{k.AccessKeyID, k.SecretAccessKey, k.SessionToken, k.Expiration}, nil
+	return Credentials{AccessKeyID: k.AccessKeyID, SecretAccessKey: k.SecretAccessKey, SessionToken: k.SessionToken, Expires: k.Expiration}, nil
 }
 
 // Certificate is an ACM certificate summary.

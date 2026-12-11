@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/paymanprime/rotation_pqc/internal/awsconn"
+	"github.com/paymanprime/rotation_pqc/internal/awssig"
 	"github.com/paymanprime/rotation_pqc/internal/scanjob"
 	"github.com/paymanprime/rotation_pqc/internal/scantask"
 )
@@ -43,7 +44,7 @@ func (f *Fargate) url(method, key string, exp time.Duration) string {
 		return f.URL(method, key, exp)
 	}
 	c, _ := f.AWS.Credentials(context.Background())
-	return awsconn.Presign(c, method, f.Region, f.Bucket, key, exp, time.Now())
+	return awssig.Presign(c, method, f.Region, f.Bucket, key, exp, time.Now())
 }
 
 type ecsTask struct {

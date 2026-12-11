@@ -21,6 +21,7 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/paymanprime/rotation_pqc/internal/awsconn"
+	"github.com/paymanprime/rotation_pqc/internal/awssig"
 	"github.com/paymanprime/rotation_pqc/internal/ghapp"
 	"github.com/paymanprime/rotation_pqc/internal/platform"
 	"github.com/paymanprime/rotation_pqc/internal/store"
@@ -134,7 +135,7 @@ func main() {
 		}
 		return
 	}
-	creds, err := awsconn.FromECS()
+	creds, err := awssig.FromEnvironment(os.Getenv)
 	if err != nil {
 		log.Error("credentials", "err", err)
 		os.Exit(1)

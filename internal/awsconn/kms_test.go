@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -38,21 +36,5 @@ func TestKMSSignedAppToken(t *testing.T) {
 	bad.KeyID = "arn:aws:kms:us-east-1:999988887777:key/other"
 	if _, err := ghapp.AppJWT(context.Background(), "12345", time.Now(), bad); err == nil {
 		t.Fatal("unknown key signed")
-	}
-}
-
-func TestContainerCredentials(t *testing.T) {
-	n := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n++
-		fmt.Fprintf(w, `{"AccessKeyId":"ASIA%d","SecretAccessKey":"s","Token":"t","Expiration":"%s"}`, n, time.Now().Add(time.Duration(n)*4*time.Minute).UTC().Format(time.RFC3339))
-	}))
-	defer srv.Close()
-	p := &ContainerCredentials{HTTP: srv.Client(), URL: srv.URL}
-	a, _ := p.Get(context.Background()) // expires in 4 minutes: refreshed on next use
-	b, _ := p.Get(context.Background()) // expires in 8 minutes: kept
-	c, _ := p.Get(context.Background())
-	if a.AccessKeyID != "ASIA1" || b.AccessKeyID != "ASIA2" || c.AccessKeyID != "ASIA2" {
-		t.Fatal(a, b, c)
 	}
 }

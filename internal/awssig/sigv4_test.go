@@ -13,11 +13,20 @@ import (
 )
 
 // TestSigV4MatchesBotocore checks the signer against signatures produced
-// by botocore's SigV4Auth for the same requests (testdata/sigv4_botocore.json,
-// written by a script that calls botocore): the SES v2 SendEmail call the
-// alerts service makes, with and without a session token, a form POST and
-// a query GET with escaped values.
+// by botocore's SigV4Auth for the same requests: in sigv4_botocore.json
+// (written by sigv4_vectors.py) the SES v2 SendEmail call the alerts
+// service makes, with and without a session token, a form POST and a query
+// GET with escaped values; in sigv4_botocore_connector.json (from the
+// Stage 2 package) STS AssumeRole with an ARN in the form body, ACM's JSON
+// API with a session token, an ELBv2 query with an escaped ARN and a
+// CloudFront REST GET.
 func TestSigV4MatchesBotocore(t *testing.T) {
+	for _, file := range []string{"testdata/sigv4_botocore.json", "testdata/sigv4_botocore_connector.json"} {
+		checkVectors(t, file)
+	}
+}
+
+func checkVectors(t *testing.T, file string) {
 	var f struct {
 		Generator string
 		Cases     []struct {
@@ -30,7 +39,7 @@ func TestSigV4MatchesBotocore(t *testing.T) {
 			Authorization                            string
 		}
 	}
-	b, _ := os.ReadFile("testdata/sigv4_botocore.json")
+	b, _ := os.ReadFile(file)
 	if err := json.Unmarshal(b, &f); err != nil || len(f.Cases) != 4 {
 		t.Fatal(err)
 	}
@@ -45,7 +54,7 @@ func TestSigV4MatchesBotocore(t *testing.T) {
 			t.Errorf("%s:\n got  %s\n want %s", c.Name, got, c.Authorization)
 		}
 	}
-	t.Logf("%d vectors from %s", len(f.Cases), f.Generator)
+	t.Logf("%s: %d vectors from %s", file, len(f.Cases), f.Generator)
 }
 
 func TestContainerCredentials(t *testing.T) {
@@ -89,3 +98,30 @@ func TestFromEnvironment(t *testing.T) {
 		t.Fatal("no credentials accepted")
 	}
 }
+
+// TestPresignMatchesBotocore checks S3 presigned URLs against botocore's
+// S3SigV4QueryAuth, including a key that needs escaping.
+func TestPresignMatchesBotocore(t *testing.T) {
+	var f struct {
+		Cases []struct {
+			Name, Method, Bucket, Key, Region, URL, Token string
+			Expires                                       int
+			AccessKey                                     string `json:"access_key"`
+			SecretKey                                     string `json:"secret_key"`
+			AmzDate                                       string `json:"amz_date"`
+		}
+	}
+	b, _ := os.ReadFile("testdata/presign_botocore.json")
+	if err := json.Unmarshal(b, &f); err != nil || len(f.Cases) != 3 {
+		t.Fatal(err)
+	}
+	for _, c := range f.Cases {
+		now, _ := time.Parse("20060102T150405Z", c.AmzDate)
+		got := Presign(Credentials{AccessKeyID: c.AccessKey, SecretAccessKey: c.SecretKey, SessionToken: c.Token}, c.Method, c.Region, c.Bucket, c.Key, time.Duration(c.Expires)*time.Second, now)
+		if sig(got) != sig(c.URL) || strings.Split(got, "?")[0] != strings.Split(c.URL, "?")[0] {
+			t.Errorf("%s:\n got  %s\n want %s", c.Name, got, c.URL)
+		}
+	}
+}
+
+func sig(u string) string { return u[strings.LastIndex(u, "X-Amz-Signature=")+16:] }
