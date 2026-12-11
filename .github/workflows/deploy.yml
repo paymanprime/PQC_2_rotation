@@ -1,0 +1,62 @@
+name: deploy
+on:
+  push:
+    branches: [main]
+permissions:
+  id-token: write # OIDC: short-lived AWS credentials, no stored keys
+  contents: read
+concurrency: deploy
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/ci-images
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - id: push
+        run: |
+          ref="${{ steps.ecr.outputs.registry }}/selfcheck:${GITHUB_SHA}"
+          docker build -t "$ref" .
+          docker push "$ref"
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$ref")
+          echo "image=$digest" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@v3
+      - run: cosign sign --yes "${{ steps.push.outputs.image }}" # keyless, identity = this workflow
+  staging:
+    needs: image
+    runs-on: ubuntu-24.04
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::444455556666:role/deploy-staging
+          aws-region: us-east-1
+      - uses: hashicorp/setup-terraform@v3
+      - run: |
+          cd deploy/terraform/stage0
+          terraform init -backend-config=env/staging.hcl
+          terraform apply -auto-approve -var-file=env/staging.tfvars -var "image=${{ needs.image.outputs.image }}"
+      - run: ./scripts/smoke.sh https://staging.check.example.com
+  production:
+    needs: [image, staging]
+    runs-on: ubuntu-24.04
+    environment: production # a person approves; the environment allows only main
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::777788889999:role/deploy-production
+          aws-region: us-east-1
+      - uses: hashicorp/setup-terraform@v3
+      - run: |
+          cd deploy/terraform/stage0
+          terraform init -backend-config=env/prod.hcl
+          terraform apply -auto-approve -var-file=env/prod.tfvars -var "image=${{ needs.image.outputs.image }}"
+      - run: ./scripts/smoke.sh https://check.example.com
