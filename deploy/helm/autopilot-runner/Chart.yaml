@@ -1,0 +1,6 @@
+apiVersion: v2
+name: autopilot-runner
+description: Rotation Autopilot customer-side runner. Outbound only; reads the logs and probes the endpoints you allow.
+type: application
+version: 1.5.0
+appVersion: "1.5.0"

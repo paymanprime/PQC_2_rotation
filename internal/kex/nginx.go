@@ -97,6 +97,7 @@ func ParseNginx(file, src string) ([]*Directive, error) {
 				return nil, fmt.Errorf("%s:%d: unexpected '{'", file, line)
 			}
 			*stack[len(stack)-1].list = append(*stack[len(stack)-1].list, cur)
+			cur.Block = []*Directive{} // non-nil even when empty: a block is never a simple directive
 			stack = append(stack, frame{&cur.Block})
 			cur = nil
 		case c == '}':

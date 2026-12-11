@@ -1,0 +1,6 @@
+{
+  "name": "web",
+  "dependencies": {
+    "jose": "^5"
+  }
+}

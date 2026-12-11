@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/paymanprime/rotation_pqc/internal/kex"
 	"github.com/paymanprime/rotation_pqc/internal/probe"
@@ -215,5 +216,24 @@ func TestSSHD96(t *testing.T) {
 		} else {
 			t.Logf("%s: %v", bad, err)
 		}
+	}
+}
+
+// TestRehearsal runs a month's rehearsal of the Go-source template, and
+// one of a deliberately broken rollback that leaves the hybrid in place.
+func TestRehearsal(t *testing.T) {
+	p := pki(t)
+	base := []tls.CurveID{tls.X25519, tls.CurveP256}
+	good := Rehearse(context.Background(), GoTemplate(p, base), name, peers(p), time.Date(2027, 4, 30, 2, 0, 0, 0, time.UTC))
+	broken := GoTemplate(p, base)
+	broken.Rollback = broken.Candidate
+	bad := Rehearse(context.Background(), broken, name, peers(p), time.Date(2027, 4, 30, 2, 0, 0, 0, time.UTC))
+	for _, pr := range bad.Properties {
+		if !pr.Pass {
+			t.Logf("broken rollback: %s: %s", pr.ID, pr.Detail)
+		}
+	}
+	if !good.Pass || bad.Pass {
+		t.Fatalf("good %+v\nbad %+v", good, bad)
 	}
 }

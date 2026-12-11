@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -174,6 +175,54 @@ func SSHD(ctx context.Context, sshd, keygen, dir, extra string) (string, func(),
 		return "", nil, fmt.Errorf("sshd -t: %s", bytes.TrimSpace(out))
 	}
 	cmd := exec.CommandContext(ctx, sshd, "-D", "-e", "-f", cfg)
+	if err := cmd.Start(); err != nil {
+		return "", nil, err
+	}
+	addr := "127.0.0.1:" + strconv.Itoa(port)
+	if err := waitPort(addr, 5*time.Second); err != nil {
+		cmd.Process.Kill()
+		return "", nil, err
+	}
+	return addr, func() { cmd.Process.Kill(); cmd.Wait() }, nil
+}
+
+// NginxLogged runs nginx with an access log in the given format and the
+// error log at level info, where nginx records handshakes clients caused
+// to fail. It returns the address and the two log paths.
+func NginxLogged(ctx context.Context, bin string, p *PKI, curves, logFormat string) (addr, access, errlog string, stop func(), err error) {
+	dir, _ := os.MkdirTemp(p.Dir, "nginx-log-")
+	port := freePort()
+	conf := nginxConf(dir, p, port, curves)
+	b, _ := os.ReadFile(conf)
+	access, errlog = filepath.Join(dir, "access.log"), filepath.Join(dir, "error.log")
+	s := strings.Replace(string(b), "access_log off;", fmt.Sprintf("log_format tap '%s';\n    access_log %s tap;", logFormat, access), 1)
+	s = strings.Replace(s, "error_log "+dir+"/error.log;", "error_log "+errlog+" info;", 1)
+	os.WriteFile(conf, []byte(s), 0o644)
+	cmd := exec.CommandContext(ctx, bin, "-p", dir, "-c", conf, "-e", errlog)
+	if err := cmd.Start(); err != nil {
+		return "", "", "", nil, err
+	}
+	addr = "127.0.0.1:" + strconv.Itoa(port)
+	if err := waitPort(addr, 5*time.Second); err != nil {
+		cmd.Process.Kill()
+		return "", "", "", nil, err
+	}
+	return addr, access, errlog, func() { cmd.Process.Kill(); cmd.Wait() }, nil
+}
+
+// SSHDLogged is SSHD with the server's log written to a file.
+func SSHDLogged(ctx context.Context, sshd, keygen, dir, extra, logFile string) (string, func(), error) {
+	hk := filepath.Join(dir, "host_ed25519")
+	if _, err := os.Stat(hk); err != nil {
+		if out, err := exec.Command(keygen, "-q", "-t", "ed25519", "-N", "", "-f", hk).CombinedOutput(); err != nil {
+			return "", nil, fmt.Errorf("ssh-keygen: %v %s", err, out)
+		}
+	}
+	os.MkdirAll("/run/sshd", 0o755)
+	port := freePort()
+	cfg := filepath.Join(dir, fmt.Sprintf("sshd_config_%d", port))
+	os.WriteFile(cfg, []byte(fmt.Sprintf("Port %d\nListenAddress 127.0.0.1\nHostKey %s\nPidFile none\nUsePAM no\nAuthenticationMethods publickey\n%s\n", port, hk, extra)), 0o600)
+	cmd := exec.CommandContext(ctx, sshd, "-D", "-E", logFile, "-f", cfg)
 	if err := cmd.Start(); err != nil {
 		return "", nil, err
 	}

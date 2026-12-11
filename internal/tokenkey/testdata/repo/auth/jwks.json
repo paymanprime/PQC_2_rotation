@@ -1,0 +1,29 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "kid": "legacy-2019",
+      "use": "sig",
+      "alg": "RS256",
+      "n": "2jOr7ZJLjTrsRJpBFJ38APSiUNMlwSQgJ81atXlGIzv88zRWQm_VaPYjHVAsIJvEMaoPincvGU2M02ASAhXbFsD2eF3-2GSXz9baAyajlQEjvC9J_vtJNROciBCp3DVi8qh2adKWPPulwni6hCVXLceWin7x4alzugvF_2jsTGk",
+      "e": "AQAB"
+    },
+    {
+      "kty": "RSA",
+      "kid": "main-2024",
+      "use": "sig",
+      "alg": "RS256",
+      "n": "hVl4QAR5jM73a2D9i2iDmlF3BsX7k26L0OUvCrHEZjN3j8-bM6T2ML679ArZujw5HrR3hYdrNDG4yM6VSF50N3bPUlxJJx8YsAFktxY4M0N1Rb1dMc_cC-vJQu__2QOM8AofAlHx7zVjLiPtvN3uBmd9r_hUppwfexihn6HcjBtzWPCI_-A9s-G2pVFxtgN-Py5DH1VhYZxdq4G6lg2OohlLBxANo5tm8GYrXq5bwAKkPKuCeIvGRfGqsBcJfVtrO_ekQKeXVA8Ejm8-paklCiFsFbQ3GRmz3yIZCyLwUUD72nst0Vv6narp1ilBKsCuF-VJGXNXtD4E5jRHNuHdUw",
+      "e": "AQAB"
+    },
+    {
+      "kty": "EC",
+      "kid": "mobile-2025",
+      "use": "sig",
+      "alg": "ES256",
+      "crv": "P-256",
+      "x": "ueCMuHUojEeRpg4GflMV_y7VK6O9lJiWziVFBdb_lNA",
+      "y": "M5hz0kqwb4vr_dtsQlW0_di87Rq4LKvWoewm6ymTRcc"
+    }
+  ]
+}

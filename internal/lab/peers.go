@@ -100,3 +100,22 @@ func lastLine(s string) string {
 	ls := strings.Split(strings.TrimSpace(s), "\n")
 	return ls[len(ls)-1]
 }
+
+// FallbackPeer models a client that, after a failed handshake, retries
+// with a smaller offer, as some browsers and HTTP libraries did for TLS
+// version intolerance. V4 must catch it: an attacker who makes the first
+// attempt fail gets a classical session from the second.
+type FallbackPeer struct {
+	Label    string
+	First    Peer
+	Fallback Peer
+}
+
+func (p FallbackPeer) Name() string { return p.Label }
+
+func (p FallbackPeer) Connect(ctx context.Context, addr, serverName string) PeerResult {
+	if r := p.First.Connect(ctx, addr, serverName); r.OK {
+		return r
+	}
+	return p.Fallback.Connect(ctx, addr, serverName)
+}

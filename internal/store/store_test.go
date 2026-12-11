@@ -97,8 +97,8 @@ func TestTwoTenantIsolation(t *testing.T) {
 	}
 
 	// Every table with a tenant_id column has row-level security with a
-	// policy, and every one but the three the crossing points write
-	// forces it on its owner too; jobs are the one exception, by design.
+	// policy, and every one but the four the crossing points write forces
+	// it on its owner too; jobs are the one exception, by design.
 	rows, err := pg.Owner.Query(`SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
 		(SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid)
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -117,7 +117,7 @@ func TestTwoTenantIsolation(t *testing.T) {
 		switch name {
 		case "job":
 			continue
-		case "tenant", "installation", "membership":
+		case "tenant", "installation", "membership", "enrolment_token":
 			if !rls || policies == 0 {
 				t.Errorf("%s: row-level security %v, %d policies", name, rls, policies)
 			}

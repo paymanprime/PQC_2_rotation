@@ -330,3 +330,26 @@ func TestTwinCoversTemplates(t *testing.T) {
 		t.Errorf("%d listeners: over the default per-load-balancer listener quota (50)", len(have))
 	}
 }
+
+func TestOtherStacks(t *testing.T) {
+	ha := "global\n    ssl-default-bind-curves X25519:P-256\nfrontend web\n    bind :443 ssl crt /etc/ssl/site.pem curves P-384:P-521\n    bind :8443 ssl crt /etc/ssl/site.pem curves ?X25519MLKEM768/X25519\n"
+	fs := HAProxy("haproxy.cfg", ha, OpenSSLVersion{3, 5, 1, true})
+	if len(fs) != 2 || fs[0].Target != "?X25519MLKEM768/X25519:P-256" || fs[1].Target != "?SecP384r1MLKEM1024/P-384:P-521" || fs[0].Status != Change {
+		t.Fatalf("%+v", fs)
+	}
+	dir := t.TempDir()
+	os.WriteFile(dir+"/haproxy.cfg", []byte(ha), 0o644)
+	e, err := ListEdit(dir, fs[0])
+	if err != nil || !strings.Contains(e.After, "ssl-default-bind-curves ?X25519MLKEM768/X25519:P-256\n") || strings.Count(e.After, "\n") != strings.Count(ha, "\n") {
+		t.Fatalf("%v %s", err, e.After)
+	}
+	ap := Apache("ssl.conf", "<VirtualHost *:443>\n  SSLOpenSSLConfCmd Groups X25519:prime256v1\n</VirtualHost>\n", OpenSSLVersion{3, 0, 13, true})
+	if len(ap) != 1 || ap[0].Status != Blocked || !strings.Contains(ap[0].Meta["verify"], "configtest does not apply") {
+		t.Fatalf("%+v", ap)
+	}
+	cd := Caddy("Caddyfile", "example.com {\n  tls {\n    curves x25519 secp256r1\n  }\n}\n")
+	ev := Envoy("envoy.yaml", "tls_params:\n  ecdh_curves:\n  - X25519\n  - P-256\n")
+	if len(cd) != 1 || cd[0].Target != "x25519mlkem768 x25519 secp256r1" || len(ev) != 1 || ev[0].Current != "X25519,P-256" {
+		t.Fatalf("%+v %+v", cd, ev)
+	}
+}

@@ -83,6 +83,17 @@ type Repo struct {
 	commits       map[string]commit
 	PRs           []*PR
 	Checks        []CheckRun
+	DeployKeys    []DeployKey
+}
+
+// DeployKey is a repository's SSH deploy key. GitHub's deploy keys are
+// immutable: replacing one is adding a new key and deleting the old.
+type DeployKey struct {
+	ID        int64  `json:"id"`
+	Key       string `json:"key"`
+	Title     string `json:"title"`
+	ReadOnly  bool   `json:"read_only"`
+	CreatedAt string `json:"created_at"`
 }
 
 // Server is the fake. Field access from tests must hold Mu.
@@ -655,6 +666,43 @@ func (s *Server) repoAPI(w http.ResponseWriter, r *http.Request, t *tokenInfo) {
 		json.NewDecoder(r.Body).Decode(&req)
 		repo.PRs[n-1].Title, repo.PRs[n-1].Body = req.Title, req.Body
 		writeJSON(w, 200, map[string]any{"number": n})
+	case rest == "keys" && m == "GET":
+		if !need(w, t, "administration", "read") {
+			return
+		}
+		writeJSON(w, 200, repo.DeployKeys)
+	case rest == "keys" && m == "POST":
+		if !need(w, t, "administration", "write") {
+			return
+		}
+		var req struct {
+			Title, Key string
+			ReadOnly   bool `json:"read_only"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
+		for _, k := range repo.DeployKeys {
+			if strings.Join(strings.Fields(k.Key)[:2], " ") == strings.Join(strings.Fields(req.Key)[:min(2, len(strings.Fields(req.Key)))], " ") {
+				fail(w, 422, "key is already in use")
+				return
+			}
+		}
+		s.nextID++
+		k := DeployKey{ID: s.nextID, Key: req.Key, Title: req.Title, ReadOnly: req.ReadOnly, CreatedAt: s.Now().UTC().Format(time.RFC3339)}
+		repo.DeployKeys = append(repo.DeployKeys, k)
+		writeJSON(w, 201, k)
+	case strings.HasPrefix(rest, "keys/") && m == "DELETE":
+		if !need(w, t, "administration", "write") {
+			return
+		}
+		id, _ := strconv.ParseInt(strings.TrimPrefix(rest, "keys/"), 10, 64)
+		for i, k := range repo.DeployKeys {
+			if k.ID == id {
+				repo.DeployKeys = append(repo.DeployKeys[:i], repo.DeployKeys[i+1:]...)
+				w.WriteHeader(204)
+				return
+			}
+		}
+		fail(w, 404, "Not Found")
 	case rest == "check-runs" && m == "POST":
 		if !need(w, t, "checks", "write") {
 			return

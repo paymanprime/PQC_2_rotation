@@ -1,0 +1,1 @@
+{"findings":[{"client":"haproxy","file":"etc/haproxy/haproxy.cfg","status":"assisted"}]}

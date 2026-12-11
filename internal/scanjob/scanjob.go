@@ -184,7 +184,8 @@ func keyExchange(dir string, in Input, res *Result) {
 	type edit func(root string, f kex.Finding) (kex.Edit, error)
 	var all []kex.Finding
 	editors := map[string]edit{"nginx": kex.NginxEdit, "elb-terraform": kex.ELBTerraformEdit, "sshd": kex.SSHDEdit,
-		"go-mod": kex.GoModuleEdit, "go-source": kex.GoSourceEdit, "go-godebug": kex.GoSourceEdit, "go-env": kex.GoEnvEdit}
+		"go-mod": kex.GoModuleEdit, "go-source": kex.GoSourceEdit, "go-godebug": kex.GoSourceEdit, "go-env": kex.GoEnvEdit,
+		"haproxy": kex.ListEdit, "apache": kex.ListEdit}
 	collectAll := func(root string) []kex.Finding {
 		var fs []kex.Finding
 		n, problems, _ := kex.Nginx(root, in.OpenSSL)
@@ -226,6 +227,15 @@ func keyExchange(dir string, in Input, res *Result) {
 			case strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go"):
 				mod, dock := moduleOf(root, filepath.Dir(p))
 				fs = append(fs, kex.GoSource(rel, src, kex.GoToolchain(mod, dock, in.Go))...)
+			case strings.HasSuffix(name, ".cfg") && strings.Contains(src, "bind") && strings.Contains(src, "curves"):
+				fs = append(fs, kex.HAProxy(rel, src, in.OpenSSL)...)
+			case strings.HasSuffix(name, ".conf") && strings.Contains(src, "SSLOpenSSLConfCmd"):
+				fs = append(fs, kex.Apache(rel, src, in.OpenSSL)...)
+			case name == "Caddyfile" || strings.HasSuffix(name, ".caddyfile"):
+				fs = append(fs, kex.Caddy(rel, src)...)
+			case (strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml")) && strings.Contains(src, "ecdh_curves"):
+				fs = append(fs, kex.Envoy(rel, src)...)
+				fs = append(fs, kex.GoEnv(rel, src)...)
 			case strings.HasPrefix(name, "Dockerfile") || strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml"):
 				fs = append(fs, kex.GoEnv(rel, src)...)
 				fs = append(fs, kex.IngressNginx(rel, src)...)
@@ -325,7 +335,7 @@ func Encode(w io.Writer, r Result) error {
 // answers do not say.
 func serverOf(dir string, f kex.Finding, in Input) string {
 	switch f.Client {
-	case "nginx":
+	case "nginx", "haproxy", "apache":
 		if in.OpenSSL.Known {
 			return fmt.Sprintf("openssl %d.%d", in.OpenSSL.Major, in.OpenSSL.Minor)
 		}

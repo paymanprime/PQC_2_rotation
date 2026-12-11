@@ -2,6 +2,8 @@ package fakeaws
 
 import (
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
@@ -20,7 +22,7 @@ import (
 // identifier on AssumeRole, the session token afterwards, and ACM's
 // default filters (RSA_2048 only; N2 hierarchies only when asked).
 func New() *Server {
-	s := &Server{Roles: map[string]string{}, Objects: map[string][]byte{}, Keys: map[string]*rsa.PrivateKey{}, tasks: map[string]*fakeTask{}, token: map[string]string{}}
+	s := &Server{Roles: map[string]string{}, Objects: map[string][]byte{}, Keys: map[string]*rsa.PrivateKey{}, ECKeys: map[string]*ecdsa.PrivateKey{}, tasks: map[string]*fakeTask{}, token: map[string]string{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
@@ -40,9 +42,11 @@ type Server struct {
 	Run func(env map[string]string) int
 	// Keys are KMS signing keys by key id; the private half never leaves
 	// the fake, as with a key imported into KMS.
-	Keys  map[string]*rsa.PrivateKey
-	tasks map[string]*fakeTask
-	token map[string]string
+	Keys map[string]*rsa.PrivateKey
+	// ECKeys are ECC_NIST_P384 signing keys (the runner CA).
+	ECKeys map[string]*ecdsa.PrivateKey
+	tasks  map[string]*fakeTask
+	token  map[string]string
 }
 
 type fakeTask struct {
@@ -93,8 +97,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			json.Unmarshal(body, &in)
 			s.mu.Lock()
 			k, ok := s.Keys[in.KeyID]
+			ek, eok := s.ECKeys[in.KeyID]
 			s.Calls = append(s.Calls, "kms:Sign "+in.KeyID)
 			s.mu.Unlock()
+			if eok && strings.Contains(auth, "/kms/aws4_request") && in.MessageType == "DIGEST" && in.SigningAlgorithm == "ECDSA_SHA_384" && len(in.Message) == 48 {
+				sig, _ := ecdsa.SignASN1(rand.Reader, ek, in.Message) // KMS returns DER-encoded ECDSA signatures
+				json.NewEncoder(w).Encode(map[string]any{"KeyId": in.KeyID, "Signature": sig, "SigningAlgorithm": in.SigningAlgorithm})
+				return
+			}
 			if !ok || !strings.Contains(auth, "/kms/aws4_request") || in.MessageType != "DIGEST" || in.SigningAlgorithm != "RSASSA_PKCS1_V1_5_SHA_256" || len(in.Message) != 32 {
 				http.Error(w, `{"__type":"AccessDeniedException"}`, 400)
 				return

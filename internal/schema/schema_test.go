@@ -18,8 +18,14 @@ import (
 
 func TestMigrationsEmbedded(t *testing.T) {
 	ms, err := schema.Migrations()
-	if err != nil || len(ms) < 3 || ms[0].Version != "001_init" || ms[1].Version != "002_outbox" || ms[2].Version != "003_app" {
+	want := []string{"001_init", "002_outbox", "003_app", "004_app_ops", "005_stage3"}
+	if err != nil || len(ms) != len(want) {
 		t.Fatalf("%v %+v", err, ms)
+	}
+	for i, m := range ms {
+		if m.Version != want[i] {
+			t.Fatalf("migration %d is %s, want %s", i, m.Version, want[i])
+		}
 	}
 }
 

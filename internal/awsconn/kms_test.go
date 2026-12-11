@@ -2,8 +2,13 @@ package awsconn
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
 	"net/http"
 	"testing"
 	"time"
@@ -36,5 +41,36 @@ func TestKMSSignedAppToken(t *testing.T) {
 	bad.KeyID = "arn:aws:kms:us-east-1:999988887777:key/other"
 	if _, err := ghapp.AppJWT(context.Background(), "12345", time.Now(), bad); err == nil {
 		t.Fatal("unknown key signed")
+	}
+}
+
+// TestKMSRunnerCA issues a runner certificate with the CA key held in KMS
+// and verifies it with crypto/x509.
+func TestKMSRunnerCA(t *testing.T) {
+	fa := fakeaws.New()
+	defer fa.Close()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	fa.ECKeys["alias/runner-ca"] = caKey
+	signer := KMSECDSA{C: &Client{Creds: Credentials{AccessKeyID: "ASIAX", SecretAccessKey: "x"}, HTTP: fa.Client(),
+		Endpoint: func(string, string) string { return fa.URL }}, Region: "us-east-1", KeyID: "alias/runner-ca", Pub: &caKey.PublicKey}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Autopilot runner CA"}, IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), SignatureAlgorithm: x509.ECDSAWithSHA384}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &caKey.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, _ := x509.ParseCertificate(der)
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	lt := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "runner-1", OrganizationalUnit: []string{"t-acme"}},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, SignatureAlgorithm: x509.ECDSAWithSHA384}
+	ld, err := x509.CreateCertificate(rand.Reader, lt, ca, &leafKey.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _ := x509.ParseCertificate(ld)
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Fatal(err)
 	}
 }

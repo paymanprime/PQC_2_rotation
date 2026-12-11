@@ -1,0 +1,63 @@
+{{- $image := ternary (printf "%s@%s" .Values.image.repository .Values.image.digest) (printf "%s:%s" .Values.image.repository .Values.image.tag) (ne .Values.image.digest "") -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+data:
+  ca.pem: {{ .Values.controlPlane.caPEM | quote }}
+  runner.json: |
+    {"control": {{ .Values.controlPlane.url | quote }}, "ca_file": "/etc/autopilot-runner/ca.pem",
+     "state_dir": "/var/lib/autopilot-runner",
+     "allow": {"probe": {{ .Values.allow.probe | toJson }}, "logs": {{ .Values.allow.logs | toJson }}}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-state
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources: { requests: { storage: 16Mi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: {{ .Release.Name }} } }
+  template:
+    metadata:
+      labels: { app: {{ .Release.Name }} }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, fsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      initContainers:
+        - name: enrol
+          image: {{ $image }}
+          args: ["enrol", "-if-needed", "-control", {{ .Values.controlPlane.url | quote }}, "-ca", "/etc/autopilot-runner/ca.pem",
+                 "-token-file", "/run/enrolment/token", "-state", "/var/lib/autopilot-runner"]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: config, mountPath: /etc/autopilot-runner, readOnly: true }
+            - { name: state, mountPath: /var/lib/autopilot-runner }
+            - { name: enrolment, mountPath: /run/enrolment, readOnly: true }
+      containers:
+        - name: runner
+          image: {{ $image }}
+          args: ["run", "-config", "/etc/autopilot-runner/runner.json"]
+          resources: {{ .Values.resources | toJson }}
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: config, mountPath: /etc/autopilot-runner, readOnly: true }
+            - { name: state, mountPath: /var/lib/autopilot-runner }
+            {{- if .Values.hostLogs.enabled }}
+            - { name: logs, mountPath: {{ .Values.hostLogs.path }}, readOnly: true }
+            {{- end }}
+      volumes:
+        - { name: config, configMap: { name: {{ .Release.Name }}-config } }
+        - { name: state, persistentVolumeClaim: { claimName: {{ .Release.Name }}-state } }
+        - { name: enrolment, secret: { secretName: {{ .Values.enrolment.tokenSecret }}, optional: true } }
+        {{- if .Values.hostLogs.enabled }}
+        - { name: logs, hostPath: { path: {{ .Values.hostLogs.path }}, type: Directory } }
+        {{- end }}
