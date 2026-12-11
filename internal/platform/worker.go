@@ -11,9 +11,12 @@ import (
 	"time"
 
 	"github.com/paymanprime/rotation_pqc/internal/ghapp"
+	"github.com/paymanprime/rotation_pqc/internal/kex"
+	"github.com/paymanprime/rotation_pqc/internal/labruns"
 	"github.com/paymanprime/rotation_pqc/internal/redact"
 	"github.com/paymanprime/rotation_pqc/internal/scanjob"
 	"github.com/paymanprime/rotation_pqc/internal/store"
+	"github.com/paymanprime/rotation_pqc/internal/verify"
 )
 
 // RunOnce claims and runs one job of the given kinds; false if none.
@@ -29,6 +32,12 @@ func (p *Platform) RunOnce(ctx context.Context, kinds []string) (bool, error) {
 		err = p.openPR(ctx, j)
 	case "scan.cloud":
 		err = p.scanCloud(ctx, j)
+	case "evidence.close":
+		err = p.closeEvidence(ctx, j)
+	case "probe.endpoint":
+		err = p.probeEndpoint(ctx, j)
+	case "tenant.purge":
+		err = p.purge(ctx, j)
 	default:
 		err = fmt.Errorf("no handler for %s", j.Kind)
 	}
@@ -46,6 +55,22 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 	if err := json.Unmarshal(j.Payload, &sp); err != nil {
 		return err
 	}
+	// GitHub refuses tokens for a suspended or deleted installation, and a
+	// repository taken out of the installation is no longer ours to read:
+	// such jobs end without doing anything.
+	if ok, err := p.DB.InstallationUsable(ctx, j.Tenant, sp.Installation); err != nil || !ok {
+		return err
+	}
+	if _, live, err := p.DB.RepoByID(ctx, j.Tenant, sp.RepoID); err != nil || !live {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	facts, err := p.DB.Facts(ctx, j.Tenant, sp.RepoID)
+	if err != nil {
+		return err
+	}
 	c := p.Broker.Client(ghapp.ScanScope(sp.Installation, sp.Repo))
 	ref := sp.Ref
 	if ref == "HEAD" {
@@ -53,6 +78,9 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 			DefaultBranch string `json:"default_branch"`
 		}
 		if err := c.Do(ctx, http.MethodGet, "/repos/"+sp.Owner+"/"+sp.Repo, nil, &meta); err != nil {
+			return err
+		}
+		if err := p.DB.SetDefaultBranch(ctx, j.Tenant, sp.RepoID, meta.DefaultBranch); err != nil {
 			return err
 		}
 		var r struct {
@@ -76,7 +104,8 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 	if int64(len(archive)) > p.Archive {
 		return fmt.Errorf("archive larger than %d bytes", p.Archive)
 	}
-	res, err := p.Sandbox.Scan(ctx, archive, scanjob.Input{Now: p.now(), Margin: p.Margin})
+	res, err := p.Sandbox.Scan(ctx, archive, scanjob.Input{Now: p.now(), Margin: p.Margin,
+		OpenSSL: kex.ParseOpenSSL(facts["openssl"]), SSH: kex.ParseOpenSSH(facts["openssh"]), Go: kex.ParseGoVersion(facts["go"])})
 	if err != nil {
 		return err
 	}
@@ -109,7 +138,18 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 		if !c.Pass {
 			status = "failed"
 		}
-		results, _ := json.Marshal(c.Results)
+		checks := c.Results
+		var cited string
+		if strings.HasPrefix(c.Template, "kex/") {
+			var labResults []verify.Result
+			var ok bool
+			labResults, cited, ok = p.labFor(c.Template, c.Server)
+			checks = append(checks, labResults...)
+			if !ok && status == "verified" {
+				status = "unverified"
+			}
+		}
+		results, _ := json.Marshal(checks)
 		type fileMeta struct {
 			Path, BeforeSHA256, AfterSHA256 string
 		}
@@ -121,7 +161,7 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 		}
 		files, _ := json.Marshal(metas)
 		id, err := p.DB.SaveChange(ctx, j.Tenant, store.Change{FindingID: fid, Template: c.Template, Branch: "autopilot/" + c.FID,
-			Status: status, Results: results, Diff: diff.String(), Files: files})
+			Status: status, Results: results, Diff: diff.String(), Files: files, Server: c.Server, LabRun: cited})
 		if err != nil {
 			return err
 		}
@@ -146,6 +186,32 @@ func orDash(s string) string {
 	return s
 }
 
+// labFor returns the lab properties that stand behind a key-exchange
+// template on a server version, as results citing the run, and whether a
+// passing run exists. Without one the change is unverified.
+func (p *Platform) labFor(template, server string) ([]verify.Result, string, bool) {
+	var run labruns.Run
+	ok := false
+	if p.Labs != nil {
+		run, ok = p.Labs.For(template, server)
+	}
+	if !ok {
+		why := "no lab run of " + template + " on " + server
+		if server == "unknown" || strings.Contains(server, ">=") {
+			why += "; answer which version the server runs and the next scan looks again"
+		}
+		return []verify.Result{{Property: "V2, V3, V5, V6 in the lab", Pass: false, Detail: "not run: " + why}}, "", false
+	}
+	var out []verify.Result
+	for _, pr := range run.Properties {
+		if pr.Name == "V8" {
+			continue // the scan's own V8 covers the change itself
+		}
+		out = append(out, verify.Result{Property: pr.Name + " (lab run " + run.ID + ")", Pass: pr.Pass, Detail: pr.Detail})
+	}
+	return out, run.ID, run.Pass
+}
+
 // RequestPR is what the board calls when a person asks for a pull request.
 func (p *Platform) RequestPR(ctx context.Context, tenant, change string) error {
 	c, err := p.DB.ChangeByID(ctx, tenant, change)
@@ -154,6 +220,9 @@ func (p *Platform) RequestPR(ctx context.Context, tenant, change string) error {
 	}
 	if c.Status != "verified" && c.Status != "open" {
 		return fmt.Errorf("change is %s", c.Status)
+	}
+	if strings.HasPrefix(c.Template, "kex/") && c.LabRun == "" {
+		return fmt.Errorf("no lab run stands behind %s on %s", c.Template, c.Server)
 	}
 	_, err = p.DB.Enqueue(ctx, tenant, "pr.open", change, map[string]string{"change": change})
 	return err
@@ -165,6 +234,9 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	c, err := p.DB.ChangeByID(ctx, j.Tenant, pl.Change)
 	if err != nil {
 		return err
+	}
+	if c.Status != "verified" && c.Status != "open" {
+		return nil // superseded since it was asked for: merged, closed, or rescanned to another state
 	}
 	raw, err := p.Blobs.Get(ctx, j.Tenant+"/"+c.ID)
 	if err != nil {
@@ -180,6 +252,9 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return err
 	}
+	if ok, err := p.DB.InstallationUsable(ctx, j.Tenant, b.Repo.Installation); err != nil || !ok {
+		return err
+	}
 	req := ghapp.ChangeRequest{Owner: b.Repo.Owner, Repo: b.Repo.Repo, Branch: c.Branch, PriorCommit: c.CommitSHA,
 		Title: Title(b.Finding), Body: Body(b.Finding, c, b.Commands, b.Notes), CommitMessage: "autopilot: " + Title(b.Finding)}
 	for _, f := range b.Files {
@@ -192,6 +267,9 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	}
 	json.Unmarshal(c.Results, &results)
 	check := &ghapp.CheckRun{Name: "Rotation Autopilot verification", Conclusion: "success", Title: "Offline checks pass"}
+	if c.LabRun != "" {
+		check.Title = "Offline checks and lab run " + c.LabRun + " pass"
+	}
 	var lines []string
 	for _, r := range results {
 		mark := "pass"
@@ -243,6 +321,9 @@ func Body(f scanjob.Finding, c store.Change, commands, notes []string) string {
 	for _, r := range rs {
 		fmt.Fprintf(&b, "- %s: %s\n", r.Property, r.Detail)
 	}
+	if c.LabRun != "" {
+		fmt.Fprintf(&b, "\nThe lab properties come from lab run `%s`: template `%s` on %s, against the peers that run lists.\n", c.LabRun, c.Template, c.Server)
+	}
 	b.WriteString("\n**Not checked.** Your own build and pipeline. Review the diff and your CI before merging.\n")
 	if len(commands) > 0 {
 		b.WriteString("\n**After merging and deploying, run:**\n```\n" + strings.Join(commands, "\n") + "\n```\n")
@@ -250,7 +331,7 @@ func Body(f scanjob.Finding, c store.Change, commands, notes []string) string {
 	for _, n := range notes {
 		b.WriteString("\nNote: " + strings.TrimSuffix(n, ".") + ".\n")
 	}
-	b.WriteString("\nRollback: revert this pull request. The platform re-checks the endpoint after merge and closes the evidence record.\n")
+	b.WriteString("\nRollback: revert this pull request. After the merge the platform keeps an evidence record of this change; where the finding names a public host name, it checks that host an hour after the merge and then daily for two weeks, and closes the record when the host serves the new setting.\n")
 	out, _ := redact.String(b.String())
 	return out
 }

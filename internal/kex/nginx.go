@@ -211,6 +211,24 @@ func ParseNginxV(out string) OpenSSLVersion {
 	return v
 }
 
+var reOpenSSLBare = regexp.MustCompile(`^(?:OpenSSL\s+)?(\d+)\.(\d+)(?:\.(\d+))?`)
+
+// ParseOpenSSL reads what a person answers: `nginx -V` output, a line such
+// as "OpenSSL 3.5.0" or a bare "3.5.0".
+func ParseOpenSSL(s string) OpenSSLVersion {
+	if v := ParseNginxV(s); v.Known {
+		return v
+	}
+	m := reOpenSSLBare.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return OpenSSLVersion{}
+	}
+	a, _ := strconv.Atoi(m[1])
+	b, _ := strconv.Atoi(m[2])
+	c, _ := strconv.Atoi(m[3])
+	return OpenSSLVersion{a, b, c, true}
+}
+
 func (v OpenSSLVersion) AtLeast(a, b int) bool {
 	return v.Known && (v.Major > a || (v.Major == a && v.Minor >= b))
 }

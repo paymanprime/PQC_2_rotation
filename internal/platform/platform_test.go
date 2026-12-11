@@ -57,6 +57,7 @@ type env struct {
 	secret []byte
 	n      int
 	aws    *fakeaws.Server
+	pg     pgtest.Roles
 }
 
 func (e *env) hook(event, delivery string, body any) int {
@@ -111,7 +112,7 @@ func setup(t *testing.T) *env {
 	p.AWS = &awsconn.Client{Creds: awsconn.Credentials{AccessKeyID: "AKIDWORKER", SecretAccessKey: "x"}, HTTP: fa.Client(),
 		Endpoint: func(string, string) string { return fa.URL }}
 	p.Scanner = "arn:aws:iam::999988887777:role/autopilot-cloud-scanner"
-	e := &env{t: t, gh: gh, db: db, p: p, secret: []byte("hook-secret"), aws: fa}
+	e := &env{t: t, gh: gh, db: db, p: p, secret: []byte("hook-secret"), aws: fa, pg: pg}
 	board := &Board{P: p, Key: []byte("session-key-0123456789"), Lifetime: 8 * time.Hour,
 		OAuth: ghapp.OAuth{ClientID: "Iv1.test", ClientSecret: "shh", WebBase: gh.TS.URL, APIBase: gh.TS.URL, HTTP: gh.TS.Client()}}
 	e.srv = httptest.NewServer(board.Routes([][]byte{e.secret}))
@@ -243,12 +244,12 @@ func TestAppBeta(t *testing.T) {
 		t.Fatal("no cloud scan job")
 	}
 	var attempts int
-	e.db.SQL.QueryRow(`SELECT attempts FROM job WHERE kind = 'scan.cloud'`).Scan(&attempts)
+	e.db.SQL.QueryRow(`SELECT attempts FROM job WHERE kind = 'scan.cloud' AND key LIKE '%/initial'`).Scan(&attempts)
 	if attempts != 1 {
 		t.Fatalf("scan before the role exists: attempts %d", attempts)
 	}
 	e.aws.Trust(role, ext[1])
-	e.db.SQL.Exec(`UPDATE job SET run_after = now() WHERE kind = 'scan.cloud'`)
+	e.db.SQL.Exec(`UPDATE job SET run_after = now() WHERE kind = 'scan.cloud' AND key LIKE '%/initial'`)
 	if ran, err := e.p.RunOnce(ctx, []string{"scan.cloud"}); !ran || err != nil {
 		t.Fatal("cloud scan", err)
 	}

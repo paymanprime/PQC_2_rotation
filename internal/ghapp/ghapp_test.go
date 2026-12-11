@@ -124,6 +124,32 @@ func TestBrokerScopes(t *testing.T) {
 	}
 }
 
+// TestAPIVersion: every request names the version, the default unless the
+// broker is told otherwise, and a version GitHub does not know is refused.
+func TestAPIVersion(t *testing.T) {
+	gh, b := setup(t)
+	ctx := context.Background()
+	if err := b.Client(ScanScope(7, "infra")).Do(ctx, "GET", "/repos/acme/infra", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range gh.Versions {
+		if v != DefaultAPIVersion {
+			t.Fatalf("sent %q", v)
+		}
+	}
+	old := &Broker{AppID: b.AppID, Signer: b.Signer, Base: b.Base, HTTP: b.HTTP, APIVersion: "2022-11-28"}
+	if err := old.Client(ScanScope(7, "infra")).Do(ctx, "GET", "/repos/acme/infra", nil, nil); err != nil {
+		t.Fatalf("the previous version is still supported: %v", err)
+	}
+	if v := gh.Versions[len(gh.Versions)-1]; v != "2022-11-28" {
+		t.Fatalf("sent %q", v)
+	}
+	bad := &Broker{AppID: b.AppID, Signer: b.Signer, Base: b.Base, HTTP: b.HTTP, APIVersion: "2031-01-01"}
+	if err := bad.Client(ScanScope(7, "infra")).Do(ctx, "GET", "/repos/acme/infra", nil, nil); !IsStatus(err, 400) {
+		t.Fatalf("unknown version: %v", err)
+	}
+}
+
 func TestJWTChecks(t *testing.T) {
 	_, b := setup(t)
 	// The nine-minute JWT, back-dated a minute, is inside GitHub's ten-minute window.

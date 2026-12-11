@@ -117,6 +117,27 @@ func (d *DB) UpsertRepos(ctx context.Context, tenant string, repos []Repo) error
 	})
 }
 
+// Repos lists a tenant's repositories that are still installed.
+func (d *DB) Repos(ctx context.Context, tenant string) ([]Repo, error) {
+	var out []Repo
+	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id, installation_id, full_name, default_branch FROM repository WHERE removed_at IS NULL ORDER BY full_name`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r Repo
+			if err := rows.Scan(&r.ID, &r.Installation, &r.FullName, &r.DefaultBranch); err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 // Finding is a stored finding (certificate or key exchange).
 type Finding struct {
 	ID       string          `json:"id"`
@@ -223,16 +244,34 @@ type Change struct {
 	Files     json.RawMessage `json:"files"`
 	CommitSHA string          `json:"commit_sha,omitempty"`
 	PR        int             `json:"pr,omitempty"`
+	Server    string          `json:"server,omitempty"`
+	LabRun    string          `json:"lab_run,omitempty"`
 }
 
 func (d *DB) SaveChange(ctx context.Context, tenant string, c Change) (string, error) {
 	var id string
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `INSERT INTO change (tenant_id, finding_id, template, branch, status, results, diff, files)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-			ON CONFLICT (tenant_id, finding_id, template) DO UPDATE SET status = EXCLUDED.status, results = EXCLUDED.results,
-			  diff = EXCLUDED.diff, files = EXCLUDED.files, updated_at = now()
-			RETURNING id`, tenant, c.FindingID, c.Template, c.Branch, c.Status, string(c.Results), c.Diff, string(c.Files)).Scan(&id)
+		// A rescan plans the change again. It must not undo what happened
+		// to it since: a merged change stays merged; an open pull request
+		// stays open while the plan is the same, and when the plan changed
+		// (the default branch moved) the change is offered again, keeping
+		// its pull request and commit so that asking again updates them.
+		// An open pull request whose plan is unchanged keeps its status
+		// only while the new plan would still be opened (verified): if the
+		// lab run behind it is withdrawn, the change says so.
+		return tx.QueryRowContext(ctx, `INSERT INTO change (tenant_id, finding_id, template, branch, status, results, diff, files, server, lab_run)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), NULLIF($10, ''))
+			ON CONFLICT (tenant_id, finding_id, template) DO UPDATE SET
+			  status = CASE WHEN change.status = 'merged' THEN 'merged'
+			                WHEN change.status = 'open' AND change.files = EXCLUDED.files AND EXCLUDED.status = 'verified' THEN 'open'
+			                ELSE EXCLUDED.status END,
+			  results = CASE WHEN change.status = 'merged' THEN change.results ELSE EXCLUDED.results END,
+			  diff = CASE WHEN change.status = 'merged' THEN change.diff ELSE EXCLUDED.diff END,
+			  files = CASE WHEN change.status = 'merged' THEN change.files ELSE EXCLUDED.files END,
+			  server = CASE WHEN change.status = 'merged' THEN change.server ELSE EXCLUDED.server END,
+			  lab_run = CASE WHEN change.status = 'merged' THEN change.lab_run ELSE EXCLUDED.lab_run END,
+			  updated_at = now()
+			RETURNING id`, tenant, c.FindingID, c.Template, c.Branch, c.Status, string(c.Results), c.Diff, string(c.Files), c.Server, c.LabRun).Scan(&id)
 	})
 	return id, err
 }
@@ -240,15 +279,16 @@ func (d *DB) SaveChange(ctx context.Context, tenant string, c Change) (string, e
 func (d *DB) ChangeByID(ctx context.Context, tenant, id string) (Change, error) {
 	var c Change
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		var commit sql.NullString
+		var commit, server, run sql.NullString
 		var pr sql.NullInt64
 		var res, files []byte
-		err := tx.QueryRowContext(ctx, `SELECT id, finding_id, template, branch, status, results, diff, files, commit_sha, pr_number FROM change WHERE id = $1`, id).
-			Scan(&c.ID, &c.FindingID, &c.Template, &c.Branch, &c.Status, &res, &c.Diff, &files, &commit, &pr)
+		err := tx.QueryRowContext(ctx, `SELECT id, finding_id, template, branch, status, results, diff, files, commit_sha, pr_number, server, lab_run
+			FROM change WHERE id = $1`, id).
+			Scan(&c.ID, &c.FindingID, &c.Template, &c.Branch, &c.Status, &res, &c.Diff, &files, &commit, &pr, &server, &run)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
-		c.Results, c.Files, c.CommitSHA, c.PR = res, files, commit.String, int(pr.Int64)
+		c.Results, c.Files, c.CommitSHA, c.PR, c.Server, c.LabRun = res, files, commit.String, int(pr.Int64), server.String, run.String
 		return err
 	})
 	return c, err
@@ -291,7 +331,8 @@ func (d *DB) ChangeOpened(ctx context.Context, tenant, id, commit string, pr int
 func (d *DB) ChangeMerged(ctx context.Context, tenant, branch string) (string, error) {
 	var id string
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `UPDATE change SET status = 'merged', updated_at = now() WHERE branch = $1 AND status = 'open' RETURNING id`, branch).Scan(&id)
+		err := tx.QueryRowContext(ctx, `UPDATE change SET status = 'merged', updated_at = now()
+			WHERE branch = $1 AND pr_number IS NOT NULL AND status NOT IN ('merged', 'closed') RETURNING id`, branch).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -344,6 +385,23 @@ func (d *DB) Claim(ctx context.Context, kinds []string, lease time.Duration) (*J
 func (d *DB) Done(ctx context.Context, id int64) error {
 	_, err := d.SQL.ExecContext(ctx, `UPDATE job SET done_at = now(), locked_until = NULL, last_error = NULL WHERE id = $1`, id)
 	return err
+}
+
+// EnqueueAfter adds a job that becomes ready after delay, unless one with
+// the same kind and key exists. Recurring work (the daily cloud scan, the
+// probes that close evidence) is a chain of such jobs, each queuing the
+// next, so nothing outside the queue has to remember a schedule. The delay
+// counts on the database's clock, the one Claim reads.
+func (d *DB) EnqueueAfter(ctx context.Context, tenant, kind, key string, payload any, delay time.Duration) (bool, error) {
+	b, _ := json.Marshal(payload)
+	res, err := d.SQL.ExecContext(ctx, `INSERT INTO job (tenant_id, kind, key, payload, run_after) VALUES ($1, $2, $3, $4, now() + $5::interval)
+		ON CONFLICT (kind, key) DO NOTHING`,
+		tenant, kind, key, string(b), fmt.Sprintf("%d seconds", int64(delay.Seconds())))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // Retry releases the job with exponential backoff, or gives up after 8 attempts.

@@ -13,8 +13,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/paymanprime/rotation_pqc/internal/kex"
 	"github.com/paymanprime/rotation_pqc/internal/scanjob"
 )
 
@@ -24,11 +26,49 @@ type Env struct {
 	ResultURL  string `json:"RESULT_URL"`
 	Now        string `json:"SCAN_NOW"`    // RFC 3339; the dispatcher's clock, so a scan is reproducible
 	Margin     string `json:"SCAN_MARGIN"` // Go duration
+	// Versions people told us, empty when unknown: the OpenSSL nginx runs
+	// with ("3.5.0"), the OpenSSH sshd is ("9.6") and the Go toolchain
+	// that builds the code ("1.24").
+	OpenSSL    string `json:"SCAN_OPENSSL"`
+	OpenSSH    string `json:"SCAN_OPENSSH"`
+	Go         string `json:"SCAN_GO"`
 	MaxArchive int64  `json:"-"`
 }
 
+var envNames = []string{"ARCHIVE_URL", "RESULT_URL", "SCAN_NOW", "SCAN_MARGIN", "SCAN_OPENSSL", "SCAN_OPENSSH", "SCAN_GO"}
+
 func FromEnviron(get func(string) string) Env {
-	return Env{ArchiveURL: get("ARCHIVE_URL"), ResultURL: get("RESULT_URL"), Now: get("SCAN_NOW"), Margin: get("SCAN_MARGIN")}
+	return Env{ArchiveURL: get("ARCHIVE_URL"), ResultURL: get("RESULT_URL"), Now: get("SCAN_NOW"), Margin: get("SCAN_MARGIN"),
+		OpenSSL: get("SCAN_OPENSSL"), OpenSSH: get("SCAN_OPENSSH"), Go: get("SCAN_GO")}
+}
+
+// EnvFor is the environment that passes in to the task.
+func EnvFor(archiveURL, resultURL string, in scanjob.Input) Env {
+	e := Env{ArchiveURL: archiveURL, ResultURL: resultURL, Now: in.Now.UTC().Format(time.RFC3339), Margin: in.Margin.String()}
+	if in.OpenSSL.Known {
+		e.OpenSSL = in.OpenSSL.String()
+	}
+	if in.SSH.Known {
+		e.OpenSSH = fmt.Sprintf("%d.%d", in.SSH.Major, in.SSH.Minor)
+	}
+	if in.Go[0] != 0 {
+		e.Go = fmt.Sprintf("%d.%d", in.Go[0], in.Go[1])
+	}
+	return e
+}
+
+// Input is the scan input the environment describes.
+func (e Env) Input() (scanjob.Input, error) {
+	now, err := time.Parse(time.RFC3339, e.Now)
+	if err != nil {
+		return scanjob.Input{}, fmt.Errorf("SCAN_NOW: %w", err)
+	}
+	margin, err := time.ParseDuration(e.Margin)
+	if err != nil {
+		return scanjob.Input{}, fmt.Errorf("SCAN_MARGIN: %w", err)
+	}
+	return scanjob.Input{Now: now, Margin: margin, OpenSSL: kex.ParseOpenSSL(e.OpenSSL), SSH: kex.ParseOpenSSH(e.OpenSSH),
+		Go: kex.ParseGoVersion(e.Go)}, nil
 }
 
 func (e Env) Pairs() []map[string]string {
@@ -36,7 +76,10 @@ func (e Env) Pairs() []map[string]string {
 	b, _ := json.Marshal(e)
 	var m map[string]string
 	json.Unmarshal(b, &m)
-	for _, k := range []string{"ARCHIVE_URL", "RESULT_URL", "SCAN_NOW", "SCAN_MARGIN"} {
+	for _, k := range envNames {
+		if m[k] == "" && strings.HasPrefix(k, "SCAN_") && k != "SCAN_NOW" && k != "SCAN_MARGIN" {
+			continue
+		}
 		out = append(out, map[string]string{"name": k, "value": m[k]})
 	}
 	return out
@@ -47,13 +90,9 @@ func Main(ctx context.Context, e Env, hc *http.Client) error {
 	if e.MaxArchive == 0 {
 		e.MaxArchive = 256 << 20
 	}
-	now, err := time.Parse(time.RFC3339, e.Now)
+	in, err := e.Input()
 	if err != nil {
-		return fmt.Errorf("SCAN_NOW: %w", err)
-	}
-	margin, err := time.ParseDuration(e.Margin)
-	if err != nil {
-		return fmt.Errorf("SCAN_MARGIN: %w", err)
+		return err
 	}
 	req, _ := http.NewRequestWithContext(ctx, "GET", e.ArchiveURL, nil)
 	resp, err := hc.Do(req)
@@ -71,7 +110,7 @@ func Main(ctx context.Context, e Env, hc *http.Client) error {
 	if int64(len(archive)) > e.MaxArchive {
 		return errors.New("archive too large")
 	}
-	res, err := scanjob.Run(bytes.NewReader(archive), scanjob.Input{Now: now, Margin: margin})
+	res, err := scanjob.Run(bytes.NewReader(archive), in)
 	if err != nil {
 		return err
 	}

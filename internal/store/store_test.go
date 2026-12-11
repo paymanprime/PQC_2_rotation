@@ -96,6 +96,42 @@ func TestTwoTenantIsolation(t *testing.T) {
 		t.Fatal("installation lookup")
 	}
 
+	// Every table with a tenant_id column has row-level security with a
+	// policy, and every one but the three the crossing points write
+	// forces it on its owner too; jobs are the one exception, by design.
+	rows, err := pg.Owner.Query(`SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
+		(SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid)
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relkind = 'r'
+		  AND (EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'tenant_id') OR c.relname = 'tenant')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for rows.Next() {
+		var name string
+		var rls, force bool
+		var policies int
+		rows.Scan(&name, &rls, &force, &policies)
+		checked++
+		switch name {
+		case "job":
+			continue
+		case "tenant", "installation", "membership":
+			if !rls || policies == 0 {
+				t.Errorf("%s: row-level security %v, %d policies", name, rls, policies)
+			}
+		default:
+			if !rls || !force || policies == 0 {
+				t.Errorf("%s: row-level security %v, forced %v, %d policies", name, rls, force, policies)
+			}
+		}
+	}
+	rows.Close()
+	if checked < 10 {
+		t.Fatalf("only %d tenant tables found", checked)
+	}
+
 	// A second scan without fa2 resolves it.
 	d.SaveScan(ctx, a, 1, "sha-a2", []Finding{finding("fa1", "affected")}, now.Add(time.Hour))
 	if qa, _ = d.Queue(ctx, a); len(qa) != 1 {

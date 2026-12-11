@@ -7,14 +7,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/paymanprime/rotation_pqc/internal/awsconn"
-	"io"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/paymanprime/rotation_pqc/internal/awsconn"
 	"github.com/paymanprime/rotation_pqc/internal/ghapp"
 	"github.com/paymanprime/rotation_pqc/internal/scanjob"
 	"github.com/paymanprime/rotation_pqc/internal/store"
@@ -77,7 +77,21 @@ type Platform struct {
 	Archive int64 // largest archive accepted, bytes
 	AWS     *awsconn.Client
 	Scanner string // ARN of our role that assumes customer roles, named in their trust policy
+	Prober  Prober // the post-merge check; nil leaves evidence open with the offline checks only
+	Labs    Labs   // lab runs that stand behind key-exchange templates
 }
+
+// Schedules. Recurring work is a chain of jobs, each queuing the next.
+const (
+	PurgeAfter      = 30 * 24 * time.Hour // data kept after the App is uninstalled
+	CloudEvery      = 24 * time.Hour      // AWS connections are scanned again daily
+	FirstProbeAfter = time.Hour           // time to deploy after a merge
+	ProbeEvery      = 24 * time.Hour
+	ProbeLimit      = 15 // the first probe and fourteen daily ones
+)
+
+// Kinds are the job kinds the worker runs.
+var Kinds = []string{"scan.repo", "scan.cloud", "pr.open", "evidence.close", "probe.endpoint", "tenant.purge"}
 
 func (p *Platform) now() time.Time {
 	if p.Now != nil {
@@ -117,14 +131,41 @@ func (p *Platform) OnEvent(ctx context.Context, e ghapp.Event) error {
 			if err != nil {
 				return err
 			}
-			return p.addRepos(ctx, t, ev.Installation, ev.Repositories)
-		case "deleted":
+			if ev.Action == "unsuspend" {
+				if err := p.DB.SetSuspended(ctx, t, ev.Installation.ID, false, p.now()); err != nil {
+					return err
+				}
+			}
+			// The unsuspend and new-permissions events list no repositories;
+			// the ones we have are scanned again, since we were blind meanwhile.
+			repos := ev.Repositories
+			if ev.Action != "created" {
+				return p.rescanAll(ctx, t, ev.Installation.ID, e.Delivery)
+			}
+			return p.addRepos(ctx, t, ev.Installation, repos)
+		case "suspend":
 			t, err := p.DB.InstallationTenant(ctx, ev.Installation.ID)
-			if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
 				return nil
 			}
-			// Data is deleted after 30 days unless the app is installed again.
-			_, err = p.DB.Enqueue(ctx, t, "tenant.purge", fmt.Sprintf("%d/%s", ev.Installation.ID, e.Delivery), map[string]any{"installation": ev.Installation.ID})
+			if err != nil {
+				return err
+			}
+			return p.DB.SetSuspended(ctx, t, ev.Installation.ID, true, p.now())
+		case "deleted":
+			t, err := p.DB.InstallationTenant(ctx, ev.Installation.ID)
+			if errors.Is(err, store.ErrNotFound) {
+				return nil // never registered, or already deleted
+			}
+			if err != nil {
+				return err
+			}
+			if err := p.DB.MarkDeleted(ctx, t, ev.Installation.ID, p.now()); err != nil {
+				return err
+			}
+			// Data is deleted after 30 days unless the App is installed again.
+			_, err = p.DB.EnqueueAfter(ctx, t, "tenant.purge", fmt.Sprintf("%d/%s", ev.Installation.ID, e.Delivery),
+				map[string]any{"installation": ev.Installation.ID}, PurgeAfter)
 			return err
 		}
 	case "installation_repositories":
@@ -135,6 +176,15 @@ func (p *Platform) OnEvent(ctx context.Context, e ghapp.Event) error {
 		t, err := p.DB.InstallationTenant(ctx, ev.Installation.ID)
 		if err != nil {
 			return err
+		}
+		if len(ev.Removed) > 0 {
+			var ids []int64
+			for _, r := range ev.Removed {
+				ids = append(ids, r.ID)
+			}
+			if err := p.DB.RemoveRepos(ctx, t, ids, p.now()); err != nil {
+				return err
+			}
 		}
 		return p.addRepos(ctx, t, ev.Installation, ev.Added)
 	case "push":
@@ -149,6 +199,9 @@ func (p *Platform) OnEvent(ctx context.Context, e ghapp.Event) error {
 		if err != nil {
 			return err
 		}
+		if err := p.DB.SetDefaultBranch(ctx, t, ev.Repository.ID, ev.Repository.DefaultBranch); err != nil {
+			return err
+		}
 		owner, name, _ := strings.Cut(ev.Repository.FullName, "/")
 		_, err = p.DB.Enqueue(ctx, t, "scan.repo", fmt.Sprintf("%d/%s", ev.Repository.ID, ev.After),
 			scanPayload{ev.Installation.ID, ev.Repository.ID, owner, name, ev.After})
@@ -158,20 +211,51 @@ func (p *Platform) OnEvent(ctx context.Context, e ghapp.Event) error {
 		if err := json.Unmarshal(e.Body, &ev); err != nil {
 			return err
 		}
-		if ev.Action != "closed" || !ev.PullRequest.Merged || !strings.HasPrefix(ev.PullRequest.Head.Ref, "autopilot/") {
+		if ev.Action != "closed" || !strings.HasPrefix(ev.PullRequest.Head.Ref, "autopilot/") {
 			return nil
 		}
 		t, err := p.DB.InstallationTenant(ctx, ev.Installation.ID)
 		if err != nil {
 			return err
 		}
-		id, err := p.DB.ChangeMerged(ctx, t, ev.PullRequest.Head.Ref)
-		if err != nil {
+		if !ev.PullRequest.Merged {
+			// Closed without merging: the finding stays on the queue and the
+			// next scan offers the change again.
+			if _, err := p.DB.ChangeClosed(ctx, t, ev.PullRequest.Head.Ref); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
 			return nil
 		}
+		id, err := p.DB.ChangeMerged(ctx, t, ev.PullRequest.Head.Ref)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil // not ours, or already recorded
+		}
+		if err != nil {
+			return err
+		}
 		// After merge: the customer deploys; the platform re-probes and closes the evidence record.
-		_, err = p.DB.Enqueue(ctx, t, "evidence.close", id, map[string]string{"change": id, "merge": ev.PullRequest.MergeCommitSHA})
+		_, err = p.DB.Enqueue(ctx, t, "evidence.close", id, evidencePayload{Change: id, Merge: ev.PullRequest.MergeCommitSHA,
+			MergedAt: p.now().UTC(), PR: ev.PullRequest.Number})
 		return err
+	}
+	return nil
+}
+
+// rescanAll queues a scan of every repository of an installation.
+func (p *Platform) rescanAll(ctx context.Context, tenant string, installation int64, delivery string) error {
+	repos, err := p.DB.Repos(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	for _, r := range repos {
+		if r.Installation != installation {
+			continue
+		}
+		owner, name, _ := strings.Cut(r.FullName, "/")
+		if _, err := p.DB.Enqueue(ctx, tenant, "scan.repo", fmt.Sprintf("%d/%s", r.ID, delivery),
+			scanPayload{installation, r.ID, owner, name, "HEAD"}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -194,5 +278,3 @@ func (p *Platform) addRepos(ctx context.Context, tenant string, inst ghapp.Insta
 	}
 	return nil
 }
-
-var _ = io.EOF

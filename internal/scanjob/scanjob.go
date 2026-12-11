@@ -35,6 +35,7 @@ type Input struct {
 	Margin  time.Duration
 	OpenSSL kex.OpenSSLVersion
 	SSH     kex.SSHVersion
+	Go      [2]int // the Go toolchain that builds the code, when a person told us
 	Limits  fetch.Limits
 }
 
@@ -65,6 +66,7 @@ type File struct {
 type Change struct {
 	FID      string          `json:"fid"`
 	Template string          `json:"template"`
+	Server   string          `json:"server,omitempty"` // for key exchange, the version whose lab run must stand behind the template
 	Target   string          `json:"target"`
 	Files    []File          `json:"files"`
 	Commands []string        `json:"commands,omitempty"`
@@ -220,9 +222,10 @@ func keyExchange(dir string, in Input, res *Result) {
 					return nil
 				}
 				dock, _ := os.ReadFile(filepath.Join(filepath.Dir(p), "Dockerfile"))
-				fs = append(fs, kex.GoModule(rel, src, kex.DockerGoVersion(string(dock)))...)
+				fs = append(fs, kex.GoModule(rel, src, kex.GoToolchain(src, string(dock), in.Go))...)
 			case strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go"):
-				fs = append(fs, kex.GoSource(rel, src)...)
+				mod, dock := moduleOf(root, filepath.Dir(p))
+				fs = append(fs, kex.GoSource(rel, src, kex.GoToolchain(mod, dock, in.Go))...)
 			case strings.HasPrefix(name, "Dockerfile") || strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml"):
 				fs = append(fs, kex.GoEnv(rel, src)...)
 				fs = append(fs, kex.IngressNginx(rel, src)...)
@@ -244,7 +247,8 @@ func keyExchange(dir string, in Input, res *Result) {
 			res.Problems = append(res.Problems, fmt.Sprintf("%s: %v", f.ID, err))
 			continue
 		}
-		c := Change{FID: f.ID, Template: "kex/" + f.Client + "@1", Target: f.Target, Files: []File{file(e.Path, e.Before, e.After)}, Pass: true}
+		c := Change{FID: f.ID, Template: "kex/" + f.Client + "@1", Server: serverOf(dir, f, in), Target: f.Target,
+			Files: []File{file(e.Path, e.Before, e.After)}, Pass: true}
 		c.Results = []verify.Result{kexV1(dir, f, e, collectAll), kexV8(dir, f, e, collectAll)}
 		for _, r := range c.Results {
 			c.Pass = c.Pass && r.Pass
@@ -313,6 +317,53 @@ func Encode(w io.Writer, r Result) error {
 	}
 	_, err = w.Write(b)
 	return err
+}
+
+// serverOf names the server version a key-exchange change depends on, in
+// the form lab runs use: "openssl 3.5", "openssh 9.6", "go 1.24", or for a
+// load balancer the policy pair. "unknown" when the repository and the
+// answers do not say.
+func serverOf(dir string, f kex.Finding, in Input) string {
+	switch f.Client {
+	case "nginx":
+		if in.OpenSSL.Known {
+			return fmt.Sprintf("openssl %d.%d", in.OpenSSL.Major, in.OpenSSL.Minor)
+		}
+	case "sshd":
+		if in.SSH.Known {
+			return fmt.Sprintf("openssh %d.%d", in.SSH.Major, in.SSH.Minor)
+		}
+	case "elb-terraform", "elb-cloudformation":
+		return "elb " + f.Current + " -> " + f.Target
+	case "go-mod", "go-source", "go-godebug":
+		mod, dock := moduleOf(dir, filepath.Dir(filepath.Join(dir, f.File)))
+		return kex.GoToolchain(mod, dock, in.Go).String()
+	case "go-env":
+		// A Dockerfile names its own build; a manifest names none.
+		b, _ := os.ReadFile(filepath.Join(dir, f.File))
+		v := kex.DockerGoVersion(string(b))
+		if v[0] == 0 {
+			v = in.Go
+		}
+		if v[0] != 0 {
+			return fmt.Sprintf("go %d.%d", v[0], v[1])
+		}
+	}
+	return "unknown"
+}
+
+// moduleOf returns the go.mod of the module that holds dir and the
+// Dockerfile beside it, reading upward no further than root.
+func moduleOf(root, dir string) (goMod, dockerfile string) {
+	for d := dir; ; d = filepath.Dir(d) {
+		if b, err := os.ReadFile(filepath.Join(d, "go.mod")); err == nil {
+			dock, _ := os.ReadFile(filepath.Join(d, "Dockerfile"))
+			return string(b), string(dock)
+		}
+		if d == root || len(d) <= len(root) || filepath.Dir(d) == d {
+			return "", ""
+		}
+	}
 }
 
 // hasMainPackage reports whether the module rooted at dir has a main

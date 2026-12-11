@@ -76,8 +76,7 @@ func (f *Fargate) Scan(ctx context.Context, archive []byte, in scanjob.Input) (s
 	if resp.StatusCode != 200 {
 		return res, fmt.Errorf("archive upload: %d", resp.StatusCode)
 	}
-	env := scantask.Env{ArchiveURL: f.url("GET", prefix+"archive.tar.gz", 15*time.Minute), ResultURL: f.url("PUT", prefix+"result.json", 15*time.Minute),
-		Now: in.Now.UTC().Format(time.RFC3339), Margin: in.Margin.String()}
+	env := scantask.EnvFor(f.url("GET", prefix+"archive.tar.gz", 15*time.Minute), f.url("PUT", prefix+"result.json", 15*time.Minute), in)
 	var run struct {
 		Tasks    []ecsTask `json:"tasks"`
 		Failures []struct {

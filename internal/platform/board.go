@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,8 +9,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/paymanprime/rotation_pqc/internal/ghapp"
 	"github.com/paymanprime/rotation_pqc/internal/store"
+	"github.com/paymanprime/rotation_pqc/internal/verify"
 )
 
 // Board is the web interface. Sign-in is GitHub's: the user token is used
@@ -108,14 +112,42 @@ func headers(h http.Handler) http.Handler {
 func (b *Board) Routes(webhookSecrets [][]byte) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("POST /github/webhook", b.P.Receiver(webhookSecrets))
+	mux.HandleFunc("GET /{$}", b.home)
 	mux.HandleFunc("GET /login", b.login)
 	mux.HandleFunc("GET /callback", b.callback)
+	mux.HandleFunc("POST /logout", b.logout)
 	mux.HandleFunc("GET /t/{tenant}/{$}", b.queue)
 	mux.HandleFunc("GET /t/{tenant}/f/{id}", b.finding)
+	mux.HandleFunc("POST /t/{tenant}/f/{id}/answer", b.answer)
 	mux.HandleFunc("POST /t/{tenant}/c/{id}/pr", b.requestPR)
+	mux.HandleFunc("GET /t/{tenant}/c/{id}/evidence.json", b.evidence)
 	mux.HandleFunc("POST /t/{tenant}/aws", b.connectAWS)
+	mux.HandleFunc("GET /t/{tenant}/aws/{id}", b.awsConnection)
+	mux.HandleFunc("POST /t/{tenant}/aws/{id}/scan", b.scanAWS)
+	mux.HandleFunc("POST /t/{tenant}/aws/{id}/remove", b.removeAWS)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return headers(mux)
+}
+
+func (b *Board) home(w http.ResponseWriter, r *http.Request) {
+	if s, ok := b.session(r); ok && len(s.Tenants) > 0 {
+		http.Redirect(w, r, "/t/"+s.Tenants[0]+"/", http.StatusFound)
+		return
+	}
+	render(w, http.StatusOK, signIn, page{Title: "Sign in"})
+}
+
+// logout clears the session cookie. It takes a form with the CSRF token,
+// so another site cannot sign a person out.
+func (b *Board) logout(w http.ResponseWriter, r *http.Request) {
+	s, ok := b.session(r)
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if ok && (r.ParseForm() != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(s.CSRF)) != 1) {
+		http.Error(w, "form expired; reload the page", http.StatusForbidden)
+		return
+	}
+	b.cookie(w, "ap_session", "", -time.Second)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (b *Board) login(w http.ResponseWriter, r *http.Request) {
@@ -177,23 +209,177 @@ func (b *Board) tenant(w http.ResponseWriter, r *http.Request) (session, string,
 	return s, t, true
 }
 
-var pages = template.Must(template.New("queue").Parse(`<!doctype html><meta charset="utf-8"><title>Deadline queue</title>
-<body style="font-family:sans-serif;max-width:60em;margin:2em auto">
-<p>{{.Login}} &middot; {{.Name}}</p><h1>Deadline queue</h1>
-<table cellpadding="4"><tr><th>Due</th><th>Status</th><th>Surface</th><th>Where</th><th>Now</th><th>Target</th></tr>
-{{range .Findings}}<tr><td>{{if .Due}}{{.Due.Format "2 Jan 2006"}}{{end}}</td><td>{{.Status}}</td><td>{{.Surface}}</td>
-<td><a href="f/{{.ID}}">{{.Where}}</a></td><td>{{.Current}}</td><td>{{.Target}}</td></tr>{{end}}</table></body>`))
+// page is what every page's layout needs.
+type page struct {
+	Title   string
+	Login   string
+	Tenant  string
+	Name    string
+	Others  []store.TenantRef // the other tenants the session may open
+	CSRF    string
+	Flash   string
+	Content any
+}
 
-var findingPage = template.Must(template.New("finding").Parse(`<!doctype html><meta charset="utf-8"><title>Finding</title>
-<body style="font-family:sans-serif;max-width:60em;margin:2em auto"><p><a href="../">Back to the queue</a></p>
-<h1>{{.F.Rule}}</h1><p>{{.Where}}: {{.F.Current}} &rarr; {{.F.Target}} ({{.F.Status}})</p>
-{{with .C}}<h2>Proposed change ({{.Status}})</h2><pre>{{.Diff}}</pre>
-{{if eq .Status "verified"}}<form method="post" action="../c/{{.ID}}/pr"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>Open a pull request</button></form>{{end}}
-{{if .PR}}<p>Pull request #{{.PR}} is open.</p>{{end}}{{end}}</body>`))
+func (b *Board) page(s session, t, title string) page {
+	pg := page{Title: title, Login: s.Login, Tenant: t, CSRF: s.CSRF}
+	for i, id := range s.Tenants {
+		if id == t {
+			pg.Name = s.Names[i]
+		} else {
+			pg.Others = append(pg.Others, store.TenantRef{ID: id, Name: s.Names[i]})
+		}
+	}
+	return pg
+}
+
+func render(w http.ResponseWriter, code int, t *template.Template, p page) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(code)
+	t.ExecuteTemplate(w, "layout", p)
+}
+
+var funcs = template.FuncMap{
+	"date": func(t *time.Time) string {
+		if t == nil {
+			return ""
+		}
+		return t.UTC().Format("2 Jan 2006")
+	},
+	"badge": func(status string) string {
+		switch status {
+		case "renewal-will-fail", "failed", "blocked", "stale", "gave-up":
+			return "bad"
+		case "affected", "assisted", "unverified", "unknown":
+			return "warn"
+		case "change", "verified", "open":
+			return "go"
+		case "merged", "compliant", "pass", "closed":
+			return "done"
+		}
+		return "plain"
+	},
+}
+
+var layout = template.Must(template.New("layout").Funcs(funcs).Parse(`{{define "layout"}}<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · Rotation Autopilot</title>
+<style>
+:root{--ink:#1d2433;--muted:#5d6678;--line:#e3e6ec;--bg:#f6f7f9;--card:#fff;--accent:#2d5bd7;
+--bad:#b42318;--bad-bg:#fdecea;--warn:#9a5b00;--warn-bg:#fff4e0;--go:#1f6f43;--go-bg:#e6f4ec;--done:#475467;--done-bg:#eef0f3}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
+header{background:var(--card);border-bottom:1px solid var(--line)}
+.bar{max-width:72rem;margin:0 auto;padding:.7rem 1.25rem;display:flex;gap:1rem;align-items:center;flex-wrap:wrap}
+.brand{font-weight:650;letter-spacing:-.01em;margin-right:auto}.brand small{color:var(--muted);font-weight:400;margin-left:.5rem}
+.who{color:var(--muted);font-size:.9rem}
+main{max-width:72rem;margin:0 auto;padding:1.5rem 1.25rem 4rem}
+h1{font-size:1.5rem;margin:.2rem 0 1rem;letter-spacing:-.015em}h2{font-size:1.1rem;margin:2rem 0 .6rem}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1rem 1.25rem;margin:.75rem 0}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{text-align:left;padding:.55rem .75rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:.78rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);font-weight:600;background:#fafbfc}
+tr:last-child td{border-bottom:0}td.num{white-space:nowrap}
+.b{display:inline-block;border-radius:999px;padding:.05rem .55rem;font-size:.8rem;font-weight:600;white-space:nowrap}
+.b.bad{color:var(--bad);background:var(--bad-bg)}.b.warn{color:var(--warn);background:var(--warn-bg)}
+.b.go{color:var(--go);background:var(--go-bg)}.b.done,.b.plain{color:var(--done);background:var(--done-bg)}
+code,pre{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+pre{background:#0f1729;color:#e6e9ef;padding:.9rem 1rem;border-radius:8px;overflow:auto;max-height:32rem}
+.muted{color:var(--muted)}.small{font-size:.88rem}
+.stats{display:flex;gap:.75rem;flex-wrap:wrap;margin:0 0 1rem}.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.6rem 1rem;min-width:9rem}
+.stat b{display:block;font-size:1.35rem}.stat span{color:var(--muted);font-size:.85rem}
+form.inline{display:inline}button{font:inherit;font-weight:600;border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:7px;padding:.4rem .9rem;cursor:pointer}
+button.quiet{background:transparent;color:var(--accent)}button.danger{border-color:var(--bad);background:transparent;color:var(--bad)}
+input[type=text]{font:inherit;border:1px solid #c9ced8;border-radius:7px;padding:.4rem .6rem;min-width:22rem;max-width:100%}
+label{display:block;font-weight:600;margin:.4rem 0 .25rem}
+.checks li{margin:.2rem 0}.ok{color:var(--go)}.no{color:var(--bad)}.flash{background:var(--go-bg);border-color:#b7dfc6}
+.err{background:var(--bad-bg);border-color:#f3c1bb}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1rem;margin:0}dt{color:var(--muted)}dd{margin:0}
+</style>
+<header><div class="bar"><span class="brand">Rotation Autopilot{{with .Name}}<small>{{.}}</small>{{end}}</span>
+{{range .Others}}<a class="small" href="/t/{{.ID}}/">Switch to {{.Name}}</a>{{end}}
+{{if .Login}}<span class="who">Signed in as {{.Login}}</span>
+<form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet">Sign out</button></form>{{end}}
+</div></header>
+<main>{{with .Flash}}<div class="card flash">{{.}}</div>{{end}}{{template "content" .}}</main></html>{{end}}`))
+
+func pageTemplate(content string) *template.Template {
+	return template.Must(template.Must(layout.Clone()).Parse(`{{define "content"}}` + content + `{{end}}`))
+}
+
+var signIn = pageTemplate(`<div class="card" style="max-width:34rem;margin:3rem auto">
+<h1>Rotation Autopilot</h1><p>Sign in with GitHub to see the deadline queue of the organisations where the App is installed.</p>
+<p><a href="/login"><button>Sign in with GitHub</button></a></p></div>`)
+
+var queuePage = pageTemplate(`{{with .Content}}<h1>Deadline queue</h1>
+<div class="stats"><div class="stat"><b>{{.Counts.fail}}</b><span>renewal will fail</span></div>
+<div class="stat"><b>{{.Counts.affected}}</b><span>affected by the deadline</span></div>
+<div class="stat"><b>{{.Counts.change}}</b><span>key exchange to change</span></div>
+<div class="stat"><b>{{.Counts.assisted}}</b><span>need an answer</span></div>
+<div class="stat"><b>{{.Counts.ready}}</b><span>changes ready</span></div></div>
+{{if .Rows}}<table><tr><th>Due</th><th>Status</th><th>Where</th><th>Now → target</th><th>Change</th></tr>
+{{range .Rows}}<tr><td class="num">{{date .Due}}</td><td><span class="b {{badge .Status}}">{{.Status}}</span></td>
+<td><a href="f/{{.ID}}">{{.Where}}</a><div class="muted small">{{.Surface}} · {{.Client}}</div></td>
+<td class="small"><code>{{.Current}}</code>{{with .Target}} → <code>{{.}}</code>{{end}}</td>
+<td>{{with .Change}}<span class="b {{badge .Status}}">{{.Status}}</span>{{if .PR}} <span class="small">#{{.PR}}</span>{{end}}{{end}}</td></tr>{{end}}</table>
+{{else}}<div class="card">Nothing on the queue. Scans run when the App is installed and on every push to the default branch.</div>{{end}}
+
+<h2>Repositories</h2>
+{{if .Repos}}<table><tr><th>Repository</th><th>Default branch</th></tr>{{range .Repos}}<tr><td>{{.FullName}}</td><td><code>{{.DefaultBranch}}</code></td></tr>{{end}}</table>
+{{else}}<div class="card muted">No repositories yet.</div>{{end}}
+
+<h2>AWS accounts</h2>
+{{if .AWS}}<table><tr><th>Role</th><th>Regions</th><th>Last scan</th><th></th></tr>
+{{range .AWS}}<tr><td><a href="aws/{{.ID}}"><code>{{.RoleARN}}</code></a></td><td class="small">{{range $i, $r := .Regions}}{{if $i}}, {{end}}{{$r}}{{end}}</td>
+<td class="small">{{if .LastScan}}{{.LastScan.UTC.Format "2 Jan 2006 15:04"}} UTC{{else}}<span class="muted">not yet: create the role</span>{{end}}</td>
+<td><form class="inline" method="post" action="aws/{{.ID}}/scan"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="quiet">Scan now</button></form></td></tr>{{end}}</table>{{end}}
+<div class="card"><form method="post" action="aws"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<label for="role">Connect an account: the ARN of a role you will create for us</label>
+<input type="text" id="role" name="role_arn" placeholder="arn:aws:iam::111122223333:role/rotation-autopilot-read" required>
+<label for="regions">Regions</label><input type="text" id="regions" name="regions" value="us-east-1">
+<p><button>Connect</button></p><p class="muted small">Next you get the trust policy to give the role. It names our scanner role and an external
+identifier for this organisation; the role needs only AWS's read-only managed policies for ACM, Elastic Load Balancing and CloudFront.
+Accounts are scanned once a day.</p></form></div>{{end}}`)
+
+var findingPage = pageTemplate(`{{with .Content}}<p><a href="../">← Deadline queue</a></p>
+<h1>{{.F.Rule}}</h1>
+<div class="card"><dl><dt>Status</dt><dd><span class="b {{badge .F.Status}}">{{.F.Status}}</span>{{with .F.Due}} · due {{date .}}{{end}}</dd>
+<dt>Where</dt><dd>{{.Where}}</dd><dt>Now</dt><dd><code>{{.F.Current}}</code></dd>{{with .F.Target}}<dt>Target</dt><dd><code>{{.}}</code></dd>{{end}}
+{{with .Reason}}<dt>Why</dt><dd>{{.}}</dd>{{end}}{{with .Check}}<dt>To settle it</dt><dd><code>{{.}}</code></dd>{{end}}</dl></div>
+{{with .Fact}}<div class="card"><form method="post" action="{{$.Content.F.ID}}/answer"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<label for="v">{{.Question}}</label><input type="text" id="v" name="value" placeholder="{{.Example}}" value="{{$.Content.Answered}}" required>
+<p><button>Save and scan again</button></p><p class="muted small">Paste the output of the command above. The answer is kept for this repository
+and every later scan of it uses it.</p></form></div>{{end}}
+{{with .C}}<h2>Proposed change <span class="b {{badge .Status}}">{{.Status}}</span></h2>
+{{if eq .Status "unverified"}}<div class="card err">No lab run stands behind <code>{{.Template}}</code> on <code>{{.Server}}</code>, so this change cannot be opened as a pull request yet.
+{{if $.Content.Fact}}If the version is not the one the server runs, answer the question above.{{end}}</div>{{end}}
+<div class="card"><dl><dt>Template</dt><dd><code>{{.Template}}</code></dd>{{with .Server}}<dt>Server</dt><dd><code>{{.}}</code></dd>{{end}}
+{{with $.Content.Lab}}<dt>Lab run</dt><dd><code>{{.ID}}</code>: {{len .Peers}} peers, {{.Where}}, {{.Finished.UTC.Format "2 Jan 2006"}}, {{if .Pass}}<span class="ok">all properties hold</span>{{else}}<span class="no">a property fails</span>{{end}}</dd>{{end}}
+{{if .PR}}<dt>Pull request</dt><dd><a href="{{$.Content.PRURL}}">#{{.PR}}</a></dd>{{end}}</dl>
+<ul class="checks">{{range $.Content.Results}}<li>{{if .Pass}}<span class="ok">✓</span>{{else}}<span class="no">✗</span>{{end}} <b>{{.Property}}</b>: {{.Detail}}</li>{{end}}</ul></div>
+{{if or (eq .Status "verified") (eq .Status "open")}}<form method="post" action="../c/{{.ID}}/pr"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>{{if .PR}}Update the pull request{{else}}Open a pull request{{end}}</button></form>{{end}}
+<pre>{{.Diff}}</pre>{{end}}
+{{with .E}}<h2>Evidence</h2><div class="card"><dl><dt>Outcome</dt><dd>{{if .Outcome}}<span class="b {{badge .Outcome}}">{{.Outcome}}</span>{{else}}open{{end}}</dd>
+{{with .ProbeHost}}<dt>Checked host</dt><dd><code>{{.}}</code>, {{$.Content.E.Probes}} probe(s)</dd>{{end}}
+<dt>Digest</dt><dd><code class="small">{{.Digest}}</code></dd></dl>
+<p><a href="../c/{{.ChangeID}}/evidence.json">Download the record</a></p></div>{{end}}{{end}}`)
+
+var awsPage = pageTemplate(`{{with .Content}}<p><a href="/t/{{$.Tenant}}/">← Deadline queue</a></p><h1>AWS account</h1>
+<div class="card"><dl><dt>Role</dt><dd><code>{{.C.RoleARN}}</code></dd><dt>Regions</dt><dd>{{range $i, $r := .C.Regions}}{{if $i}}, {{end}}{{$r}}{{end}}</dd>
+<dt>Last scan</dt><dd>{{if .C.LastScan}}{{.C.LastScan.UTC.Format "2 Jan 2006 15:04"}} UTC{{else}}not yet{{end}}</dd></dl></div>
+<h2>Create the role</h2><p>Create the role <code>{{.C.RoleARN}}</code> with this trust policy, and attach the AWS managed policies
+<code>AWSCertificateManagerReadOnly</code>, <code>ElasticLoadBalancingReadOnly</code> and <code>CloudFrontReadOnlyAccess</code>.
+The first scan runs once the role exists, then once a day.</p>
+<pre>{{.Policy}}</pre>
+<p><form class="inline" method="post" action="{{.C.ID}}/scan"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>Scan now</button></form>
+<form class="inline" method="post" action="{{.C.ID}}/remove"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Stop scanning this account</button></form></p>{{end}}`)
+
+var errorPage = pageTemplate(`<div class="card err">{{.Content}}</div><p><a href="./">Back</a></p>`)
 
 type row struct {
 	store.Finding
-	Where string
+	Where  string
+	Change *store.ChangeSummary
 }
 
 func where(f store.Finding) string {
@@ -210,21 +396,55 @@ func where(f store.Finding) string {
 	return l.Repo + "/" + l.File + ":" + strconv.Itoa(l.Line) + " " + l.Subject
 }
 
+// form checks the CSRF token of a POST in a tenant and parses it.
+func (b *Board) form(w http.ResponseWriter, r *http.Request) (session, string, bool) {
+	s, t, ok := b.tenant(w, r)
+	if !ok {
+		return s, t, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if r.ParseForm() != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(s.CSRF)) != 1 {
+		http.Error(w, "form expired; reload the page", http.StatusForbidden)
+		return s, t, false
+	}
+	return s, t, true
+}
+
 func (b *Board) queue(w http.ResponseWriter, r *http.Request) {
 	s, t, ok := b.tenant(w, r)
 	if !ok {
 		return
 	}
-	fs, err := b.P.DB.Queue(r.Context(), t)
+	ctx := r.Context()
+	fs, err := b.P.DB.Queue(ctx, t)
 	if err != nil {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	changes, _ := b.P.DB.ChangeSummaries(ctx, t)
+	repos, _ := b.P.DB.Repos(ctx, t)
+	conns, _ := b.P.DB.AWSConnections(ctx, t)
+	counts := map[string]int{}
 	var rows []row
 	for _, f := range fs {
-		rows = append(rows, row{f, where(f)})
+		rw := row{Finding: f, Where: where(f)}
+		if c, ok := changes[f.ID]; ok {
+			rw.Change = &c
+			if c.Status == "verified" {
+				counts["ready"]++
+			}
+		}
+		switch f.Status {
+		case "renewal-will-fail":
+			counts["fail"]++
+		case "affected", "change", "assisted":
+			counts[f.Status]++
+		}
+		rows = append(rows, rw)
 	}
-	pages.Execute(w, map[string]any{"Login": s.Login, "Name": s.Names[slices.Index(s.Tenants, t)], "Findings": rows})
+	pg := b.page(s, t, "Deadline queue")
+	pg.Content = map[string]any{"Rows": rows, "Counts": counts, "Repos": repos, "AWS": conns}
+	render(w, http.StatusOK, queuePage, pg)
 }
 
 func (b *Board) finding(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +452,8 @@ func (b *Board) finding(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	f, err := b.P.DB.FindingByID(r.Context(), t, r.PathValue("id"))
+	ctx := r.Context()
+	f, err := b.P.DB.FindingByID(ctx, t, r.PathValue("id"))
 	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
@@ -241,18 +462,67 @@ func (b *Board) finding(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	c, _ := b.P.DB.ChangeForFinding(r.Context(), t, f.ID)
-	findingPage.Execute(w, map[string]any{"F": f, "Where": where(f), "C": c, "CSRF": s.CSRF})
+	reason, check := detail(f)
+	c, _ := b.P.DB.ChangeForFinding(ctx, t, f.ID)
+	content := map[string]any{"F": f, "Where": where(f), "C": c, "Reason": reason, "Check": check}
+	// An answer is asked for when the finding waits on one, or when its
+	// change cannot be verified for want of an exact version.
+	if spec, ok := factFor(f.Client); ok && f.Source == "repo" &&
+		(f.Status == "assisted" || c != nil && c.Status == "unverified" && (c.Server == "unknown" || strings.Contains(c.Server, ">="))) {
+		content["Fact"] = spec
+		if fs, err := b.P.DB.Facts(ctx, t, f.RepoID); err == nil {
+			content["Answered"] = fs[spec.Key]
+		}
+	}
+	if c != nil {
+		var results []verify.Result
+		json.Unmarshal(c.Results, &results)
+		content["Results"] = results
+		if c.LabRun != "" && b.P.Labs != nil {
+			if run, ok := b.P.Labs.ByID(c.LabRun); ok {
+				content["Lab"] = run
+			}
+		}
+		if c.PR != 0 {
+			var l struct{ Repo string }
+			json.Unmarshal(f.Location, &l)
+			content["PRURL"] = fmt.Sprintf("%s/%s/pull/%d", strings.TrimSuffix(b.OAuth.WebBase, "/"), l.Repo, c.PR)
+		}
+		if e, err := b.P.DB.EvidenceFor(ctx, t, c.ID); err == nil {
+			content["E"] = e
+		}
+	}
+	pg := b.page(s, t, f.Rule)
+	pg.Content = content
+	if r.URL.Query().Get("answered") != "" {
+		pg.Flash = "Answer saved: " + r.URL.Query().Get("answered") + ". A scan of the repository is queued and this page shows its result when it is done."
+	}
+	render(w, http.StatusOK, findingPage, pg)
 }
 
-func (b *Board) requestPR(w http.ResponseWriter, r *http.Request) {
-	s, t, ok := b.tenant(w, r)
+func (b *Board) answer(w http.ResponseWriter, r *http.Request) {
+	s, t, ok := b.form(w, r)
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	if r.ParseForm() != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(s.CSRF)) != 1 {
-		http.Error(w, "form expired; reload the page", http.StatusForbidden)
+	norm, err := b.P.Answer(r.Context(), t, r.PathValue("id"), strings.TrimSpace(r.PostForm.Get("value")), s.Login)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		http.NotFound(w, r)
+	case errors.Is(err, ErrAnswer):
+		pg := b.page(s, t, "Answer refused")
+		pg.Content = err.Error()
+		render(w, http.StatusBadRequest, errorPage, pg)
+	case err != nil:
+		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+	default:
+		http.Redirect(w, r, "/t/"+t+"/f/"+r.PathValue("id")+"?answered="+url.QueryEscape(norm), http.StatusSeeOther)
+	}
+}
+
+func (b *Board) requestPR(w http.ResponseWriter, r *http.Request) {
+	_, t, ok := b.form(w, r)
+	if !ok {
 		return
 	}
 	if err := b.P.RequestPR(r.Context(), t, r.PathValue("id")); err != nil {
@@ -266,6 +536,29 @@ func (b *Board) requestPR(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/t/"+t+"/", http.StatusSeeOther)
 }
 
+// evidence serves a change's sealed record as a download.
+func (b *Board) evidence(w http.ResponseWriter, r *http.Request) {
+	_, t, ok := b.tenant(w, r)
+	if !ok {
+		return
+	}
+	e, err := b.P.DB.EvidenceFor(r.Context(), t, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var pretty bytes.Buffer
+	json.Indent(&pretty, e.Record, "", "  ")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", `attachment; filename="evidence-`+e.ChangeID+`.json"`)
+	pretty.WriteByte('\n')
+	w.Write(pretty.Bytes())
+}
+
 var roleARN = regexp.MustCompile(`^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$`)
 
 // connectAWS records the role the customer will create and shows the
@@ -273,44 +566,80 @@ var roleARN = regexp.MustCompile(`^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/
 // identifier as a condition, and the AWS-managed read-only policies for
 // ACM, ELB and CloudFront. A scan is queued; it fails until the role exists.
 func (b *Board) connectAWS(w http.ResponseWriter, r *http.Request) {
-	s, t, ok := b.tenant(w, r)
+	s, t, ok := b.form(w, r)
 	if !ok {
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	if r.ParseForm() != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(s.CSRF)) != 1 {
-		http.Error(w, "form expired; reload the page", http.StatusForbidden)
 		return
 	}
 	arn := strings.TrimSpace(r.PostForm.Get("role_arn"))
 	if !roleARN.MatchString(arn) {
-		http.Error(w, "not an IAM role ARN", http.StatusBadRequest)
+		pg := b.page(s, t, "Not a role ARN")
+		pg.Content = "That is not an IAM role ARN. It looks like arn:aws:iam::111122223333:role/rotation-autopilot-read."
+		render(w, http.StatusBadRequest, errorPage, pg)
 		return
 	}
 	var regions []string
 	for _, x := range strings.Fields(strings.ReplaceAll(r.PostForm.Get("regions"), ",", " ")) {
-		if regionName.MatchString(x) && len(regions) < 30 {
+		if regionName.MatchString(x) && len(regions) < 30 && !slices.Contains(regions, x) {
 			regions = append(regions, x)
 		}
 	}
 	if len(regions) == 0 {
 		regions = []string{"us-east-1"}
 	}
-	c, err := b.P.DB.AddAWSConnection(r.Context(), t, arn)
+	c, err := b.P.DB.AddAWSConnection(r.Context(), t, arn, regions...)
 	if err != nil {
 		http.Error(w, "could not save the connection", http.StatusInternalServerError)
 		return
 	}
-	b.P.DB.Enqueue(r.Context(), t, "scan.cloud", c.ID+"/initial", cloudPayload{Connection: c.ID, Regions: regions})
-	policy, _ := json.MarshalIndent(TrustPolicy(b.P.Scanner, c.ExternalID), "", "  ")
-	awsPage.Execute(w, map[string]any{"ARN": arn, "Policy": string(policy), "Tenant": t, "Regions": regions})
+	b.P.DB.Enqueue(r.Context(), t, "scan.cloud", c.ID+"/initial", cloudPayload{Connection: c.ID})
+	b.showAWS(w, s, t, c, "")
 }
 
-var awsPage = template.Must(template.New("aws").Parse(`<!doctype html><meta charset="utf-8"><title>Connect AWS</title>
-<p>Create the role <code>{{.ARN}}</code> with this trust policy, and attach the AWS managed policies
-<code>AWSCertificateManagerReadOnly</code>, <code>ElasticLoadBalancingReadOnly</code> and <code>CloudFrontReadOnlyAccess</code>.
-The first scan of {{range $i, $r := .Regions}}{{if $i}}, {{end}}{{$r}}{{end}} runs once the role exists.</p>
-<pre>{{.Policy}}</pre><p><a href="/t/{{.Tenant}}/">Back to the queue</a></p>`))
+func (b *Board) showAWS(w http.ResponseWriter, s session, t string, c store.AWSConnection, flash string) {
+	policy, _ := json.MarshalIndent(TrustPolicy(b.P.Scanner, c.ExternalID), "", "  ")
+	pg := b.page(s, t, "AWS account")
+	pg.Flash = flash
+	pg.Content = map[string]any{"C": c, "Policy": string(policy)}
+	render(w, http.StatusOK, awsPage, pg)
+}
+
+func (b *Board) awsConnection(w http.ResponseWriter, r *http.Request) {
+	s, t, ok := b.tenant(w, r)
+	if !ok {
+		return
+	}
+	c, err := b.P.DB.AWSConnectionByID(r.Context(), t, r.PathValue("id"))
+	if err != nil || c.Removed {
+		http.NotFound(w, r)
+		return
+	}
+	b.showAWS(w, s, t, c, "")
+}
+
+func (b *Board) scanAWS(w http.ResponseWriter, r *http.Request) {
+	s, t, ok := b.form(w, r)
+	if !ok {
+		return
+	}
+	if err := b.P.ScanNow(r.Context(), t, r.PathValue("id")); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	c, _ := b.P.DB.AWSConnectionByID(r.Context(), t, r.PathValue("id"))
+	b.showAWS(w, s, t, c, "A scan is queued.")
+}
+
+func (b *Board) removeAWS(w http.ResponseWriter, r *http.Request) {
+	_, t, ok := b.form(w, r)
+	if !ok {
+		return
+	}
+	if err := b.P.DB.RemoveAWSConnection(r.Context(), t, r.PathValue("id"), b.now()); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, "/t/"+t+"/", http.StatusSeeOther)
+}
 
 var regionName = regexp.MustCompile(`^[a-z]{2}(-gov)?-[a-z]+-[0-9]$`)
 

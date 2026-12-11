@@ -130,6 +130,46 @@ func TestSSHD(t *testing.T) {
 	}
 }
 
+func TestGoToolchain(t *testing.T) {
+	for _, c := range []struct {
+		mod, dock string
+		answer    [2]int
+		want      string
+	}{
+		{"module m\ngo 1.24\n", "", [2]int{}, "go >=1.24"},
+		{"module m\ngo 1.22\ntoolchain go1.24.3\n", "", [2]int{}, "go >=1.24"},
+		{"module m\ngo 1.20\n", "", [2]int{}, "unknown"},                               // before 1.21 the go line binds nothing
+		{"module m\ngo 1.20\n", "", [2]int{1, 25}, "go 1.25"},                          // so an answer is used
+		{"module m\ngo 1.24\n", "FROM golang:1.23-alpine AS b\n", [2]int{}, "go 1.23"}, // the image names the build
+		{"module m\ngo 1.22\n", "", [2]int{1, 26}, "go 1.26"},                          // an answer above the bound
+		{"module m\ngo 1.24\n", "", [2]int{1, 23}, "go 1.24"},                          // an answer below the bound cannot build it
+	} {
+		if got := GoToolchain(c.mod, c.dock, c.answer).String(); got != c.want {
+			t.Errorf("%q %q %v: %s, want %s", c.mod, c.dock, c.answer, got, c.want)
+		}
+	}
+	for s, want := range map[string][2]int{"1.24": {1, 24}, "go1.24.3": {1, 24}, "go version go1.25.1 linux/amd64": {1, 25}, "x": {}} {
+		if got := ParseGoVersion(s); got != want {
+			t.Errorf("%q: %v", s, got)
+		}
+	}
+}
+
+func TestParseAnswers(t *testing.T) {
+	for in, want := range map[string]string{"3.5.0": "3.5.0", "OpenSSL 3.5.4": "3.5.4", "3.6": "3.6.0",
+		"nginx version: nginx/1.27.4\nbuilt with OpenSSL 3.0.13 30 Jan 2024\nrunning with OpenSSL 3.5.1 1 Jul 2025\n": "3.5.1", "yes": "unknown"} {
+		if got := ParseOpenSSL(in).String(); got != want {
+			t.Errorf("openssl %q: %s, want %s", in, got, want)
+		}
+	}
+	for in, want := range map[string]SSHVersion{"9.6": {9, 6, true}, "OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13 30 Jan 2024": {9, 6, true},
+		"SSH-2.0-OpenSSH_10.0": {10, 0, true}, "no idea": {}} {
+		if got := ParseOpenSSH(in); got != want {
+			t.Errorf("openssh %q: %+v", in, got)
+		}
+	}
+}
+
 func TestGo(t *testing.T) {
 	dock, _ := os.ReadFile(filepath.Join(repo, "svc/Dockerfile"))
 	tc := DockerGoVersion(string(dock))
@@ -137,17 +177,30 @@ func TestGo(t *testing.T) {
 		t.Fatalf("toolchain %v", tc)
 	}
 	mod, _ := os.ReadFile(filepath.Join(repo, "svc/go.mod"))
-	fs := GoModule("svc/go.mod", string(mod), tc)
+	fs := GoModule("svc/go.mod", string(mod), Toolchain{tc, true})
 	if len(fs) != 1 || fs[0].Status != Change {
 		t.Fatalf("go.mod: %+v", fs)
 	}
-	if f := GoModule("svc/go.mod", string(mod), [2]int{1, 23}); f[0].Status != Blocked {
+	if f := GoModule("svc/go.mod", string(mod), Toolchain{[2]int{1, 23}, true}); f[0].Status != Blocked {
 		t.Fatal("old toolchain must block")
 	}
+	if f := GoModule("svc/go.mod", string(mod), Toolchain{}); f[0].Status != Assisted || f[0].Check == "" {
+		t.Fatal("unknown toolchain must be assisted")
+	}
 	src, _ := os.ReadFile(filepath.Join(repo, "svc/cmd/api/main.go"))
-	gs := GoSource("svc/cmd/api/main.go", string(src))
-	if len(gs) != 1 || gs[0].Current != "X25519, CurveP256" || gs[0].Line != 11 {
+	gs := GoSource("svc/cmd/api/main.go", string(src), GoToolchain(string(mod), string(dock), [2]int{}))
+	if len(gs) != 1 || gs[0].Current != "X25519, CurveP256" || gs[0].Line != 11 || gs[0].Status != Change {
 		t.Fatalf("source: %+v", gs)
+	}
+	for tc, want := range map[Toolchain]Status{{}: Assisted, {[2]int{1, 22}, false}: Assisted, {[2]int{1, 22}, true}: Blocked,
+		{[2]int{1, 24}, false}: Change, {[2]int{1, 25}, true}: Change} {
+		g := GoSource("svc/cmd/api/main.go", string(src), tc)
+		if g[0].Status != want || (want == Assisted) != (g[0].Check != "") {
+			t.Errorf("%v: %+v", tc, g[0])
+		}
+		if g[0].ID != gs[0].ID {
+			t.Error("the finding's identity must not depend on the toolchain")
+		}
 	}
 	env := GoEnv("svc/Dockerfile", string(dock))
 	k8s, _ := os.ReadFile(filepath.Join(repo, "k8s/api.yaml"))
@@ -189,7 +242,7 @@ func TestGoEditsTakeEffect(t *testing.T) {
 	if got := offers(); strings.Contains(got, "X25519MLKEM768") {
 		t.Fatalf("go 1.22 module offered the hybrid: %s", got)
 	}
-	f := GoModule("go.mod", string(mod), [2]int{1, 24})[0]
+	f := GoModule("go.mod", string(mod), Toolchain{[2]int{1, 24}, true})[0]
 	e, err := GoModuleEdit(dir, f)
 	if err != nil {
 		t.Fatal(err)
@@ -229,7 +282,7 @@ func TestGoSourceEditCompiles(t *testing.T) {
 		t.Skip("no go command")
 	}
 	src, _ := os.ReadFile(filepath.Join(repo, "svc/cmd/api/main.go"))
-	f := GoSource("svc/cmd/api/main.go", string(src))[0]
+	f := GoSource("svc/cmd/api/main.go", string(src), Toolchain{[2]int{1, 24}, true})[0]
 	e, err := GoSourceEdit(repo, f)
 	if err != nil {
 		t.Fatal(err)

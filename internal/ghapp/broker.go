@@ -51,14 +51,15 @@ func ChangeScope(inst int64, repo string) Scope {
 // installation tokens narrowed to one job's scope. It is the only component
 // that can authenticate as the app.
 type Broker struct {
-	AppID  string
-	Signer Signer
-	Base   string
-	HTTP   *http.Client
-	Now    func() time.Time
-	mu     sync.Mutex
-	cache  map[string]Token
-	Issued int // tokens requested from GitHub, for tests and metrics
+	AppID      string
+	Signer     Signer
+	Base       string
+	APIVersion string // DefaultAPIVersion when empty
+	HTTP       *http.Client
+	Now        func() time.Time
+	mu         sync.Mutex
+	cache      map[string]Token
+	Issued     int // tokens requested from GitHub, for tests and metrics
 }
 
 // RefreshBefore is how long before expiry a cached token is replaced, so a
@@ -87,7 +88,7 @@ func (b *Broker) Token(ctx context.Context, s Scope) (Token, error) {
 	if err != nil {
 		return Token{}, err
 	}
-	c := &Client{Base: b.Base, HTTP: b.HTTP, UserAgent: "rotation-autopilot",
+	c := &Client{Base: b.Base, APIVersion: b.APIVersion, HTTP: b.HTTP, UserAgent: "rotation-autopilot",
 		Auth: func(context.Context) (string, error) { return jwt, nil }}
 	var t Token
 	var raw struct {
@@ -128,7 +129,7 @@ func (b *Broker) Token(ctx context.Context, s Scope) (Token, error) {
 
 // Client returns a REST client that authenticates with tokens for the scope.
 func (b *Broker) Client(s Scope) *Client {
-	return &Client{Base: b.Base, HTTP: b.HTTP, UserAgent: "rotation-autopilot", MaxWait: 2 * time.Minute, Remaining: -1,
+	return &Client{Base: b.Base, APIVersion: b.APIVersion, HTTP: b.HTTP, UserAgent: "rotation-autopilot", MaxWait: 2 * time.Minute, Remaining: -1,
 		Auth: func(ctx context.Context) (string, error) {
 			t, err := b.Token(ctx, s)
 			return t.Value, err
@@ -137,6 +138,6 @@ func (b *Broker) Client(s Scope) *Client {
 
 // AppClient authenticates as the app itself (JWT), for /app endpoints.
 func (b *Broker) AppClient() *Client {
-	return &Client{Base: b.Base, HTTP: b.HTTP, UserAgent: "rotation-autopilot", MaxWait: 2 * time.Minute, Remaining: -1,
+	return &Client{Base: b.Base, APIVersion: b.APIVersion, HTTP: b.HTTP, UserAgent: "rotation-autopilot", MaxWait: 2 * time.Minute, Remaining: -1,
 		Auth: func(ctx context.Context) (string, error) { return AppJWT(ctx, b.AppID, b.now(), b.Signer) }}
 }

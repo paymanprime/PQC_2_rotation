@@ -34,6 +34,23 @@ func ParseSSHBanner(b string) SSHVersion {
 	return SSHVersion{a, c, true}
 }
 
+var reSSHBare = regexp.MustCompile(`^(\d+)\.(\d+)`)
+
+// ParseOpenSSH reads what a person answers: the banner, `ssh -V` output
+// ("OpenSSH_9.6p1 Ubuntu-3ubuntu13, OpenSSL 3.0.13 ...") or a bare "9.6".
+func ParseOpenSSH(s string) SSHVersion {
+	if v := ParseSSHBanner(s); v.Known {
+		return v
+	}
+	m := reSSHBare.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return SSHVersion{}
+	}
+	a, _ := strconv.Atoi(m[1])
+	c, _ := strconv.Atoi(m[2])
+	return SSHVersion{a, c, true}
+}
+
 func (v SSHVersion) atLeast(a, b int) bool {
 	return v.Known && (v.Major > a || (v.Major == a && v.Minor >= b))
 }

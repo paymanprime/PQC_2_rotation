@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -14,18 +15,25 @@ type AWSConnection struct {
 	RoleARN    string     `json:"role_arn"`
 	ExternalID string     `json:"external_id"`
 	LastScan   *time.Time `json:"last_scan,omitempty"`
+	Regions    []string   `json:"regions"`
+	Removed    bool       `json:"removed,omitempty"`
 }
 
 // AddAWSConnection records a role the customer will create. The external
 // identifier is generated here, never chosen by the customer, so a role
 // trusting us for one tenant cannot be claimed by another.
-func (d *DB) AddAWSConnection(ctx context.Context, tenant, roleARN string) (AWSConnection, error) {
+func (d *DB) AddAWSConnection(ctx context.Context, tenant, roleARN string, regions ...string) (AWSConnection, error) {
 	b := make([]byte, 16)
 	rand.Read(b)
-	c := AWSConnection{RoleARN: roleARN, ExternalID: "ap-" + hex.EncodeToString(b)}
+	if len(regions) == 0 {
+		regions = []string{"us-east-1"}
+	}
+	c := AWSConnection{RoleARN: roleARN, ExternalID: "ap-" + hex.EncodeToString(b), Regions: regions}
+	rj, _ := json.Marshal(regions)
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `INSERT INTO aws_connection (tenant_id, role_arn, external_id) VALUES ($1, $2, $3) RETURNING id`,
-			tenant, roleARN, c.ExternalID).Scan(&c.ID)
+		return tx.QueryRowContext(ctx, `INSERT INTO aws_connection (tenant_id, role_arn, external_id, regions)
+			VALUES ($1, $2, $3, ARRAY(SELECT jsonb_array_elements_text($4::jsonb))) RETURNING id`,
+			tenant, roleARN, c.ExternalID, string(rj)).Scan(&c.ID)
 	})
 	return c, err
 }
@@ -33,8 +41,16 @@ func (d *DB) AddAWSConnection(ctx context.Context, tenant, roleARN string) (AWSC
 func (d *DB) AWSConnectionByID(ctx context.Context, tenant, id string) (AWSConnection, error) {
 	var c AWSConnection
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `SELECT id, role_arn, external_id, last_scan FROM aws_connection WHERE id = $1`, id).
-			Scan(&c.ID, &c.RoleARN, &c.ExternalID, &c.LastScan)
+		var regions []byte
+		var removed sql.NullTime
+		err := tx.QueryRowContext(ctx, `SELECT id, role_arn, external_id, last_scan, array_to_json(regions), removed_at FROM aws_connection WHERE id = $1`, id).
+			Scan(&c.ID, &c.RoleARN, &c.ExternalID, &c.LastScan, &regions, &removed)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		json.Unmarshal(regions, &c.Regions)
+		c.Removed = removed.Valid
+		return err
 	})
 	return c, err
 }

@@ -39,17 +39,25 @@ var ErrRateLimited = errors.New("github rate limit: retry later")
 // Client is a REST client for one credential (an installation token or a
 // user token). Mutating requests are sent one at a time, as GitHub asks of
 // integrations to stay clear of its secondary rate limits.
+// DefaultAPIVersion is the REST API version the App asks for. 2026-03-10
+// removed fields the App does not read (merge_commit_sha in pull request
+// objects, has_downloads and other old repository fields) and changed
+// submodule entries in directory listings, which the App does not list;
+// 2022-11-28 stays supported for at least 24 months from March 2026.
+const DefaultAPIVersion = "2026-03-10"
+
 type Client struct {
-	Base      string // https://api.github.com
-	HTTP      *http.Client
-	Auth      func(ctx context.Context) (string, error) // returns the bearer token
-	UserAgent string
-	MaxWait   time.Duration       // longest sleep for a rate limit; beyond it, ErrRateLimited
-	Sleep     func(time.Duration) // time.Sleep unless a test replaces it
-	Now       func() time.Time    // time.Now unless a test replaces it
-	mutate    sync.Mutex          // serialises POST, PATCH, PUT and DELETE
-	mu        sync.Mutex          // guards Remaining
-	Remaining int                 // last x-ratelimit-remaining seen; -1 before any response
+	Base       string // https://api.github.com
+	APIVersion string // X-GitHub-Api-Version; DefaultAPIVersion when empty
+	HTTP       *http.Client
+	Auth       func(ctx context.Context) (string, error) // returns the bearer token
+	UserAgent  string
+	MaxWait    time.Duration       // longest sleep for a rate limit; beyond it, ErrRateLimited
+	Sleep      func(time.Duration) // time.Sleep unless a test replaces it
+	Now        func() time.Time    // time.Now unless a test replaces it
+	mutate     sync.Mutex          // serialises POST, PATCH, PUT and DELETE
+	mu         sync.Mutex          // guards Remaining
+	Remaining  int                 // last x-ratelimit-remaining seen; -1 before any response
 }
 
 func (c *Client) sleep(d time.Duration) {
@@ -122,7 +130,11 @@ func (c *Client) send(ctx context.Context, method, path string, body []byte) (*h
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	v := c.APIVersion
+	if v == "" {
+		v = DefaultAPIVersion
+	}
+	req.Header.Set("X-GitHub-Api-Version", v)
 	req.Header.Set("User-Agent", c.UserAgent)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

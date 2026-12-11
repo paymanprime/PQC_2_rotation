@@ -18,6 +18,7 @@ type OAuth struct {
 	ClientSecret string
 	WebBase      string // https://github.com
 	APIBase      string // https://api.github.com
+	APIVersion   string // DefaultAPIVersion when empty
 	HTTP         *http.Client
 }
 
@@ -66,7 +67,7 @@ type Identity struct {
 
 // Identify reads the user and the app installations visible to the user.
 func (o OAuth) Identify(ctx context.Context, t UserToken) (Identity, error) {
-	c := &Client{Base: o.APIBase, HTTP: o.HTTP, UserAgent: "rotation-autopilot", MaxWait: 10 * time.Second, Remaining: -1,
+	c := &Client{Base: o.APIBase, APIVersion: o.APIVersion, HTTP: o.HTTP, UserAgent: "rotation-autopilot", MaxWait: 10 * time.Second, Remaining: -1,
 		Auth: func(context.Context) (string, error) { return t.AccessToken, nil }}
 	var u struct {
 		ID    int64  `json:"id"`

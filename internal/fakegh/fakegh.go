@@ -102,6 +102,7 @@ type Server struct {
 	SecondaryEvery int
 	mutations      map[string]int
 	Requests       []string // "METHOD path" log, for assertions
+	Versions       []string // X-GitHub-Api-Version of each API request ("" when absent)
 	ClientSecret   string
 	nextID         int64
 	TS             *httptest.Server
@@ -287,6 +288,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case strings.HasPrefix(p, "/_codeload/"):
 		s.codeload(w, r)
+		return
+	}
+	// GitHub answers an unknown API version with 400 and one no longer
+	// supported with 410; no header means 2022-11-28.
+	switch v := r.Header.Get("X-GitHub-Api-Version"); v {
+	case "", "2022-11-28", "2026-03-10":
+		s.Versions = append(s.Versions, v)
+	default:
+		fail(w, 400, "Invalid API version: "+v)
 		return
 	}
 	auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")

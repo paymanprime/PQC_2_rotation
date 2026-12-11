@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -22,9 +24,14 @@ import (
 
 	"github.com/paymanprime/rotation_pqc/internal/awsconn"
 	"github.com/paymanprime/rotation_pqc/internal/awssig"
+	"github.com/paymanprime/rotation_pqc/internal/chain"
+	"github.com/paymanprime/rotation_pqc/internal/chain/chromeroots"
 	"github.com/paymanprime/rotation_pqc/internal/ghapp"
+	"github.com/paymanprime/rotation_pqc/internal/labruns"
 	"github.com/paymanprime/rotation_pqc/internal/platform"
+	"github.com/paymanprime/rotation_pqc/internal/selfcheck"
 	"github.com/paymanprime/rotation_pqc/internal/store"
+	"github.com/paymanprime/rotation_pqc/internal/sweep"
 )
 
 // Config is read from the environment; secrets arrive there from Secrets
@@ -46,6 +53,8 @@ type Config struct {
 	Subnets        []string
 	SecurityGroups []string
 	Bucket         string
+	APIVersion     string // GITHUB_API_VERSION; ghapp.DefaultAPIVersion when empty
+	Probe          bool   // PROBE_AFTER_MERGE: re-check endpoints after merge (default on)
 }
 
 func list(s string) []string {
@@ -63,7 +72,11 @@ func Load(mode string, get func(string) string) (Config, error) {
 		WebhookSecrets: list(get("WEBHOOK_SECRETS")), OAuthID: get("GITHUB_CLIENT_ID"), OAuthSecret: get("GITHUB_CLIENT_SECRET"),
 		AppID: get("GITHUB_APP_ID"), KMSKey: get("GITHUB_APP_KMS_KEY"), Region: get("AWS_REGION"), Scanner: get("SCANNER_ROLE_ARN"),
 		Cluster: get("SCAN_CLUSTER"), TaskDefinition: get("SCAN_TASK_DEFINITION"), Subnets: list(get("SCAN_SUBNETS")),
-		SecurityGroups: list(get("SCAN_SECURITY_GROUPS")), Bucket: get("SCAN_BUCKET")}
+		SecurityGroups: list(get("SCAN_SECURITY_GROUPS")), Bucket: get("SCAN_BUCKET"), APIVersion: get("GITHUB_API_VERSION"),
+		Probe: get("PROBE_AFTER_MERGE") != "0" && get("PROBE_AFTER_MERGE") != "false"}
+	if c.APIVersion != "" && !apiVersion.MatchString(c.APIVersion) {
+		return c, fmt.Errorf("GITHUB_API_VERSION %q is not a date like 2026-03-10", c.APIVersion)
+	}
 	need := map[string]string{"DATABASE_URL": c.DatabaseURL}
 	switch mode {
 	case "web":
@@ -92,6 +105,8 @@ func Load(mode string, get func(string) string) (Config, error) {
 	return c, nil
 }
 
+var apiVersion = regexp.MustCompile(`^20[0-9]{2}-[01][0-9]-[0-3][0-9]$`)
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	mode := ""
@@ -112,11 +127,16 @@ func main() {
 	}
 	db.SetMaxOpenConns(10)
 	db.SetConnMaxLifetime(30 * time.Minute)
-	p := &platform.Platform{DB: &store.DB{SQL: db}, Log: log, Margin: 7 * 24 * time.Hour, Archive: 256 << 20, Scanner: c.Scanner}
+	labs, err := labruns.Embedded()
+	if err != nil {
+		log.Error("lab runs", "err", err)
+		os.Exit(1)
+	}
+	p := &platform.Platform{DB: &store.DB{SQL: db}, Log: log, Margin: 7 * 24 * time.Hour, Archive: 256 << 20, Scanner: c.Scanner, Labs: labs}
 	if mode == "web" {
 		b := &platform.Board{P: p, Key: []byte(c.SessionKey), BaseURL: c.BaseURL, Lifetime: 8 * time.Hour,
 			OAuth: ghapp.OAuth{ClientID: c.OAuthID, ClientSecret: c.OAuthSecret, WebBase: "https://github.com", APIBase: "https://api.github.com",
-				HTTP: &http.Client{Timeout: 10 * time.Second}}}
+				APIVersion: c.APIVersion, HTTP: &http.Client{Timeout: 10 * time.Second}}}
 		var secrets [][]byte
 		for _, s := range c.WebhookSecrets {
 			secrets = append(secrets, []byte(s))
@@ -144,11 +164,20 @@ func main() {
 	aws := &awsconn.Client{Provider: creds.Get, HTTP: hc, Endpoint: awsconn.DefaultEndpoint}
 	p.AWS = aws
 	p.Broker = &ghapp.Broker{AppID: c.AppID, Signer: awsconn.KMSSigner{C: aws, Region: c.Region, KeyID: c.KMSKey},
-		Base: "https://api.github.com", HTTP: &http.Client{Timeout: 60 * time.Second}}
+		Base: "https://api.github.com", APIVersion: c.APIVersion, HTTP: &http.Client{Timeout: 60 * time.Second}}
+	if c.Probe {
+		// The Stage 1 checker: public addresses only, port 443, a per-address budget.
+		roots, err := chain.LoadChrome(chromeroots.Certs, chromeroots.Textproto)
+		if err != nil {
+			log.Error("root store", "err", err)
+			os.Exit(1)
+		}
+		p.Prober = sweep.NewChecker(roots, selfcheck.DefaultDeadline, false, netip.Prefix{})
+	}
 	p.Sandbox = &platform.Fargate{AWS: aws, Region: c.Region, Cluster: c.Cluster, TaskDefinition: c.TaskDefinition, Container: "scan",
 		Subnets: c.Subnets, SecurityGroups: c.SecurityGroups, Bucket: c.Bucket, HTTP: hc, Poll: 3 * time.Second, Timeout: 12 * time.Minute}
 	p.Blobs = &platform.S3Blobs{AWS: aws, Region: c.Region, Bucket: c.Bucket, HTTP: hc}
-	kinds := []string{"scan.repo", "scan.cloud", "pr.open"}
+	kinds := platform.Kinds
 	log.Info("worker started", "kinds", kinds)
 	for ctx.Err() == nil {
 		ran, err := p.RunOnce(ctx, kinds)

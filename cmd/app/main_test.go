@@ -23,8 +23,17 @@ func TestLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker["SCAN_SUBNETS"], worker["SCAN_SECURITY_GROUPS"] = "subnet-a, subnet-b", "sg-1"
-	if c, err := Load("worker", func(k string) string { return worker[k] }); err != nil || len(c.Subnets) != 2 {
-		t.Fatal(err)
+	c, err := Load("worker", func(k string) string { return worker[k] })
+	if err != nil || len(c.Subnets) != 2 || !c.Probe || c.APIVersion != "" {
+		t.Fatal(c, err)
+	}
+	worker["PROBE_AFTER_MERGE"], worker["GITHUB_API_VERSION"] = "0", "2022-11-28"
+	if c, err := Load("worker", func(k string) string { return worker[k] }); err != nil || c.Probe || c.APIVersion != "2022-11-28" {
+		t.Fatal(c, err)
+	}
+	worker["GITHUB_API_VERSION"] = "latest"
+	if _, err := Load("worker", func(k string) string { return worker[k] }); err == nil {
+		t.Fatal("a version that is not a date was accepted")
 	}
 	if _, err := Load("both", func(string) string { return "" }); err == nil {
 		t.Fatal("unknown mode")
