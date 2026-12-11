@@ -215,6 +215,9 @@ func helloGroups(b []byte) (offered, shares []uint16) {
 			return
 		}
 		p = p[2+cs:]
+		if len(p) < 1+int(p[0]) {
+			return
+		}
 		p = p[1+int(p[0]):] // compression
 		if len(p) < 2 {
 			return
