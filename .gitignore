@@ -2,6 +2,11 @@
 /selfcheck
 /validate
 /ccadb-pem
+/autopilot
+/alerts
+/migrate
+/sweeptask
+/dist/
 *.test
 cover.out
 sbom.json
@@ -21,3 +26,9 @@ crash.log
 # Python
 __pycache__/
 *.pyc
+
+# Build inputs fetched at build time
+/build/
+
+# The command-line tool's state, when run in this repository
+.autopilot/

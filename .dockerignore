@@ -1,7 +1,10 @@
-# Only go.mod, cmd/ and internal/ are needed to build the image.
+# Only these are needed to build the images.
 *
 !go.mod
 !cmd/
 !internal/
+!third_party/
+!build/rds-global-bundle.pem
 **/*_test.go
 **/testdata/
+third_party/pq/testdata/

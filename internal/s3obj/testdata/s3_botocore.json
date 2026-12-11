@@ -1,0 +1,32 @@
+{
+ "generator": "botocore 1.44.22 S3SigV4Auth",
+ "cases": [
+  {
+   "name": "s3-get",
+   "method": "GET",
+   "url": "https://autopilot-sweep-111122223333.s3.us-east-1.amazonaws.com/runs/latest/rows.json",
+   "body": "",
+   "token": "IQoJtoken",
+   "access_key": "AKIDEXAMPLE",
+   "secret_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+   "amz_date": "20261211T194327Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261211/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=5cf4333be1cf2482f52e60ece193956fcdbf0726ee5e92efa5bcadf7b5912de6",
+   "content_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+   "name": "s3-put",
+   "method": "PUT",
+   "url": "https://autopilot-sweep-111122223333.s3.us-east-1.amazonaws.com/runs/deadline-20270315T003000Z/report.csv",
+   "body": "tenant,host,verdict\nacme,api.example.com,pass\n",
+   "token": "IQoJtoken",
+   "headers": {
+    "Content-Type": "text/csv"
+   },
+   "access_key": "AKIDEXAMPLE",
+   "secret_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+   "amz_date": "20261211T194327Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261211/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=5d768641484541eea13ac48df6919ffc0dda70dd4b834ab145e408092f8b250a",
+   "content_sha256": "88dd5f3a27906241d09caebc3c51020a3812a95729ab92ed1bf067d9ec192e9a"
+  }
+ ]
+}

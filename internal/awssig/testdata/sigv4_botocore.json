@@ -1,0 +1,67 @@
+{
+ "generator": "botocore 1.44.22 SigV4Auth",
+ "cases": [
+  {
+   "name": "ses-v2-send-email",
+   "method": "POST",
+   "url": "https://email.us-east-1.amazonaws.com/v2/email/outbound-emails",
+   "region": "us-east-1",
+   "service": "ses",
+   "token": "IQoJb3JpZ2luX2VjEXAMPLETOKEN//////////wEaCXVzLWVhc3QtMSJHMEUCIQ",
+   "headers": {
+    "Content-Type": "application/json"
+   },
+   "body": "{\"FromEmailAddress\": \"alerts@check.example.com\", \"Destination\": {\"ToAddresses\": [\"ops@b.example\"]}, \"Content\": {\"Simple\": {\"Subject\": {\"Data\": \"Confirm alerts for api.example.com\", \"Charset\": \"UTF-8\"}, \"Body\": {\"Text\": {\"Data\": \"Line one\\nLine two: https://check.example.com/confirm?t=abc\", \"Charset\": \"UTF-8\"}}, \"Headers\": [{\"Name\": \"List-Unsubscribe\", \"Value\": \"<https://check.example.com/unsubscribe?t=x>\"}]}}}",
+   "access_key": "AKIDEXAMPLE",
+   "secret_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+   "amz_date": "20261211T193305Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261211/us-east-1/ses/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=56f6d300f2b8bd52f185f633d580d6cf0145696ea22bb56d2cb8871360606367"
+  },
+  {
+   "name": "ses-v2-no-token",
+   "method": "POST",
+   "url": "https://email.us-east-1.amazonaws.com/v2/email/outbound-emails",
+   "region": "us-east-1",
+   "service": "ses",
+   "token": "",
+   "headers": {
+    "Content-Type": "application/json"
+   },
+   "body": "{}",
+   "access_key": "AKIDEXAMPLE",
+   "secret_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+   "amz_date": "20261211T193305Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261211/us-east-1/ses/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=fa7276cd0f1c5a53829a38367fd6b02864e92fa125002c23fab1d802d0f1b88a"
+  },
+  {
+   "name": "sts-form-post",
+   "method": "POST",
+   "url": "https://sts.amazonaws.com/",
+   "region": "us-east-1",
+   "service": "sts",
+   "token": "",
+   "headers": {
+    "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+   },
+   "body": "Action=GetCallerIdentity&Version=2011-06-15",
+   "access_key": "AKIDEXAMPLE",
+   "secret_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+   "amz_date": "20261211T193305Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261211/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=769932fd49a02da3df4f80f079f56a15faa7c6642e8a7c779ffb3b98bf9f9c95"
+  },
+  {
+   "name": "query-get-escaped",
+   "method": "GET",
+   "url": "https://elasticloadbalancing.us-east-1.amazonaws.com/?Action=DescribeListeners&LoadBalancerArn=arn%3Aaws%3Aelasticloadbalancing%3Aus-east-1%3A111122223333%3Aloadbalancer%2Fapp%2Fmain%2Fabc&Version=2015-12-01",
+   "region": "us-east-1",
+   "service": "elasticloadbalancing",
+   "token": "tok",
+   "headers": {},
+   "body": "",
+   "access_key": "AKIDEXAMPLE",
+   "secret_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+   "amz_date": "20261211T193305Z",
+   "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261211/us-east-1/elasticloadbalancing/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=220414768e7fe29d59683e5f3614897894bbbdda94115639ec9c4211c4a8183a"
+  }
+ ]
+}

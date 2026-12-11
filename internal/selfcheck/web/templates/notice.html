@@ -1,0 +1,12 @@
+{{define "title"}}{{.Notice.Title}} | {{.Site.Name}}{{end}}
+{{define "content"}}
+<h1>{{.Notice.Title}}</h1>
+<p>{{.Notice.Text}}</p>
+{{if .Notice.Action}}
+<form class="check" action="/{{.Notice.Action}}" method="post">
+<input type="hidden" name="t" value="{{.Notice.Token}}">
+<button type="submit">{{if eq .Notice.Action "confirm"}}Confirm alerts{{if .Notice.Host}} for {{.Notice.Host}}{{end}}{{else}}Stop alerts{{if .Notice.Host}} for {{.Notice.Host}}{{end}}{{end}}</button>
+</form>
+{{end}}
+<p><a href="/">Check a name</a></p>
+{{end}}

@@ -159,3 +159,44 @@ func TestSession(t *testing.T) {
 		}
 	}
 }
+
+// fix keeps the original for rollback, so a second fix over the first
+// would overwrite it; and rollback over a file edited since fix would
+// discard the edit. Both are refused.
+func TestFixAndRollbackGuards(t *testing.T) {
+	root := copyDir(t, "../../internal/collect/testdata/repo")
+	conf := filepath.Join(root, "letsencrypt/renewal/api.example.com.conf")
+	original, _ := os.ReadFile(conf)
+	var id string
+	var scan struct {
+		Items []struct {
+			Finding struct{ ID, Client, Subject string } `json:"finding"`
+		} `json:"items"`
+	}
+	json.Unmarshal([]byte(cli(t, 0, "scan", "-now", "2026-12-17", "-json", root)), &scan)
+	for _, it := range scan.Items {
+		if it.Finding.Client == "certbot" && it.Finding.Subject == "api.example.com" {
+			id = it.Finding.ID
+		}
+	}
+	cli(t, 0, "fix", "-now", "2026-12-17", "-finding", id, root)
+	cli(t, 1, "fix", "-now", "2026-12-17", "-finding", id, "-target", "rsa4096", root)
+	fixed, _ := os.ReadFile(conf)
+	os.WriteFile(conf, append(fixed, "# edited by hand\n"...), 0o644)
+	cli(t, 1, "rollback", "-finding", id, root)
+	if b, _ := os.ReadFile(conf); !strings.HasSuffix(string(b), "# edited by hand\n") {
+		t.Fatal("refused rollback still changed the file")
+	}
+	out := cli(t, 0, "rollback", "-force", "-finding", id, root)
+	if b, _ := os.ReadFile(conf); string(b) != string(original) || !strings.Contains(out, "rolled back") {
+		t.Fatalf("forced rollback did not restore the original:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".autopilot", id)); !os.IsNotExist(err) {
+		t.Fatalf("state left after rollback: %v", err)
+	}
+	cli(t, 0, "fix", "-now", "2026-12-17", "-finding", id, root) // free to fix again
+	cli(t, 0, "rollback", "-finding", id, root)
+	if b, _ := os.ReadFile(conf); string(b) != string(original) {
+		t.Fatal("rollback after a clean fix did not restore the original")
+	}
+}

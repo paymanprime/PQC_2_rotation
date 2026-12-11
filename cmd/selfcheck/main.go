@@ -1,29 +1,25 @@
-// Command selfcheck serves the public Stage 0 self-check: a page and a JSON
+// Command selfcheck serves the public self-check: a page and a JSON
 // endpoint that say whether a site's certificate chain survives Chrome's
 // distrust of P-256 CA keys, and whether it negotiates post-quantum key
-// exchange.
+// exchange. With DATABASE_URL set it also takes alert sign-ups, shares its
+// rate limits with the other tasks and reads opt-outs from the database
+// (Stage 1); without it, it runs exactly as in Stage 0.
 package main
 
 import (
 	"context"
-	"errors"
 	"log/slog"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"strconv"
 	"syscall"
 	"time"
 
-	"github.com/paymanprime/rotation_pqc/internal/chain"
-	"github.com/paymanprime/rotation_pqc/internal/chain/chromeroots"
-	"github.com/paymanprime/rotation_pqc/internal/chain/known"
-	"github.com/paymanprime/rotation_pqc/internal/check"
-	"github.com/paymanprime/rotation_pqc/internal/guard"
-	"github.com/paymanprime/rotation_pqc/internal/limit"
-	"github.com/paymanprime/rotation_pqc/internal/probe"
+	_ "github.com/lib/pq"
+
+	"github.com/paymanprime/rotation_pqc/internal/alerts"
+	"github.com/paymanprime/rotation_pqc/internal/pgstore"
+	"github.com/paymanprime/rotation_pqc/internal/selfcheck"
 )
 
 func main() {
@@ -35,75 +31,48 @@ func main() {
 }
 
 func run(log *slog.Logger) error {
-	cfg, err := LoadConfig(os.Getenv)
+	cfg, err := selfcheck.LoadConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
-	store, err := chain.LoadChrome(chromeroots.Certs, chromeroots.Textproto)
+	s, store, err := selfcheck.New(cfg, log)
 	if err != nil {
 		return err
 	}
-	if cfg.UseKnownIntermediates {
-		certs, err := chain.ParseCertificatesPEM(known.PEM)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if cfg.DatabaseURL != "" {
+		db, err := pgstore.Open(cfg.DatabaseURL)
 		if err != nil {
 			return err
 		}
-		store.AddKnown(certs, time.Now())
+		defer db.Close()
+		// The shared limits work alongside this task's own: a request needs
+		// both. If the database is unreachable the shared limit fails open,
+		// and the in-process limits still apply.
+		s.PerClient = selfcheck.Both{s.PerClient, db.Limiter("client:", float64(cfg.ClientPerMin)/60, float64(cfg.ClientBurst), log)}
+		s.PerHost = selfcheck.Both{s.PerHost, db.Limiter("host:", float64(cfg.HostPerMin)/60, float64(cfg.HostBurst), log)}
+		s.OptOutDB = &selfcheck.OptOutList{Load: db.OptOuts}
+		if err := s.OptOutDB.Reload(ctx); err != nil {
+			log.Warn("opt-out list not loaded; using OPT_OUT_DOMAINS only until the next reload", "err", err.Error())
+		}
+		go s.OptOutDB.Run(ctx, time.Minute, log)
+		s.Watch = &selfcheck.Watching{
+			Store: db, Mail: db.Outbox(), Links: alerts.Links{Key: cfg.LinkKey, BaseURL: cfg.BaseURL},
+			PerEmail: db.StrictLimiter("confirm:", 1.0/(24*3600), 1, log),
+			// Fails closed: if the database cannot count, no confirmation is
+			// sent, because the outbox write would fail anyway.
+			Global: db.StrictLimiter("confirm-all:", float64(cfg.ConfirmPerHour)/3600, float64(cfg.ConfirmPerHour), log),
+		}
+		s.Web.Site.Alerts = true
 	}
 
-	policy := guard.Policy{Port: 443, Check: guard.Check}
-	checker := &check.Checker{
-		Resolver: net.DefaultResolver, AddrCheck: guard.Check, Port: 443, Store: store,
-		Dialer: policy.Dialer(3 * time.Second), Offers: probe.DefaultOffers,
-		PerFamily: 2, Parallel: 6, DNSTimeout: 2 * time.Second, HandshakeTimeout: 4 * time.Second,
-		Now: time.Now, Deadline: cfg.Deadline,
-		PerTarget: limit.New(float64(cfg.TargetPerMin), float64(cfg.TargetBurst), 100000),
-	}
-	web, err := NewWeb(Site{
-		Name: cfg.SiteName, Deadline: cfg.Deadline, EgressIP: cfg.EgressIP, EgressName: cfg.EgressName,
-		AbuseEmail: cfg.AbuseEmail, CacheTTL: cfg.CacheTTL,
-		RootStore: store.Name + " version " + strconv.Itoa(store.Version),
-	})
-	if err != nil {
-		return err
-	}
-	s := &Server{
-		Checker:   checker,
-		PerClient: limit.New(float64(cfg.ClientPerMin), float64(cfg.ClientBurst), 100000),
-		PerHost:   limit.New(float64(cfg.HostPerMin), float64(cfg.HostBurst), 100000),
-		Inflight:  make(chan struct{}, cfg.MaxInflight),
-		CheckTime: cfg.CheckTTL, CacheTTL: cfg.CacheTTL,
-		TrustXFF: cfg.TrustXFF, OptOut: cfg.OptOut, Log: log, Web: web,
-	}
-	srv := &http.Server{
-		Addr: cfg.Addr, Handler: s.Routes(),
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
-		WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
-		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	log.Info("listening", "addr", cfg.Addr, "revision", revision(),
+	log.Info("listening", "addr", cfg.Addr, "internal", cfg.InternalAddr, "revision", revision(),
 		"root_store_version", store.Version, "anchors", len(store.Anchors), "known_intermediates", store.Known,
-		"deadline", cfg.Deadline.Format(time.RFC3339), "opt_outs", len(cfg.OptOut), "cache_ttl", cfg.CacheTTL.String())
-
-	select {
-	case err := <-errc:
-		return err
-	case <-ctx.Done():
-	}
-	// ECS sends SIGTERM after the load balancer has stopped routing new
-	// requests to this task; let checks in progress finish.
-	log.Info("shutting down")
-	sctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(sctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+		"deadline", cfg.Deadline.Format(time.RFC3339), "opt_outs", len(cfg.OptOut), "cache_ttl", cfg.CacheTTL.String(),
+		"ipv6", cfg.IPv6, "database", cfg.DatabaseURL != "")
+	return s.Serve(ctx, cfg.Addr, cfg.InternalAddr)
 }
 
 // buildRevision is set at image build time with

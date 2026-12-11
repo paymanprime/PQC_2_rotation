@@ -5,14 +5,71 @@ package sweep
 import (
 	"context"
 	"encoding/csv"
+	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/paymanprime/rotation_pqc/internal/chain"
 	"github.com/paymanprime/rotation_pqc/internal/check"
+	"github.com/paymanprime/rotation_pqc/internal/guard"
+	"github.com/paymanprime/rotation_pqc/internal/limit"
+	"github.com/paymanprime/rotation_pqc/internal/probe"
 )
+
+// ReadTargets reads a CSV of tenant,host (a header row is allowed). Names
+// the address guard refuses are skipped and listed, not fatal: one bad row
+// must not stop a deadline-day run.
+func ReadTargets(r io.Reader) (targets []Target, skipped []string, err error) {
+	cr := csv.NewReader(r)
+	cr.FieldsPerRecord = -1
+	cr.TrimLeadingSpace = true
+	recs, err := cr.ReadAll()
+	if err != nil {
+		return nil, nil, err
+	}
+	seen := map[string]bool{}
+	for i, rec := range recs {
+		if len(rec) == 0 || (i == 0 && strings.EqualFold(strings.TrimSpace(rec[0]), "tenant")) {
+			continue
+		}
+		if len(rec) < 2 {
+			skipped = append(skipped, fmt.Sprintf("line %d: want tenant,host", i+1))
+			continue
+		}
+		h, err := guard.NormalizeHost(rec[1])
+		if err != nil {
+			skipped = append(skipped, fmt.Sprintf("line %d: %q: %v", i+1, rec[1], err))
+			continue
+		}
+		t := Target{Tenant: strings.TrimSpace(rec[0]), Host: h}
+		if seen[t.Tenant+"|"+t.Host] {
+			continue
+		}
+		seen[t.Tenant+"|"+t.Host] = true
+		targets = append(targets, t)
+	}
+	return targets, skipped, nil
+}
+
+// ReadPrevious reads a previous run's rows (JSON) into the index Run
+// compares with.
+func ReadPrevious(data []byte) (map[string]Row, error) {
+	var rows []Row
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return nil, err
+	}
+	prev := map[string]Row{}
+	for _, r := range rows {
+		prev[r.Tenant+"|"+r.Host] = r
+	}
+	return prev, nil
+}
 
 type Target struct {
 	Tenant string
@@ -44,7 +101,7 @@ type Summary struct {
 	Worsened  []Row                     `json:"worsened"`
 }
 
-var rank = map[string]int{"pass": 0, "pass-with-warning": 1, "at-risk": 2, "incomplete": 3, "fail": 4, "not-valid-now": 5, "": 6}
+var rank = map[string]int{"pass": 0, "pass-with-warning": 1, "at-risk": 2, "incomplete": 3, "fail": 4, "not-valid-now": 5, "no-result": 6}
 
 // Run probes every target with at most parallel checks in flight. Each
 // check keeps its own time budget; the sweep has none, because every target
@@ -105,4 +162,16 @@ func WriteCSV(w io.Writer, rows []Row) error {
 	}
 	cw.Flush()
 	return cw.Error()
+}
+
+// NewChecker is the checker the sweep uses: the public self-check's, with a
+// per-address budget ten times higher (600 handshakes a minute, bursts of
+// 120), because these are the customers' own endpoints and they asked for
+// the sweep.
+func NewChecker(store *chain.Store, deadline time.Time, ipv6 bool) *check.Checker {
+	return &check.Checker{Resolver: net.DefaultResolver, AddrCheck: guard.Check, Port: 443, Store: store,
+		Dialer: guard.Policy{Port: 443, Check: guard.Check}.Dialer(3 * time.Second), Offers: probe.DefaultOffers,
+		PerFamily: 2, Parallel: 6, DNSTimeout: 2 * time.Second, HandshakeTimeout: 4 * time.Second,
+		Now: time.Now, Deadline: deadline, IPv6: ipv6,
+		PerTarget: limit.New(600, 120, 100000)}
 }

@@ -98,3 +98,22 @@ func TestThroughput(t *testing.T) {
 	}
 	t.Logf("%d checks in %.2f s: %.0f checks a second on this machine (server in-process)", s.Targets, s.Seconds, float64(s.Targets)/s.Seconds)
 }
+
+func TestReadTargetsAndPrevious(t *testing.T) {
+	ts, skipped, err := ReadTargets(strings.NewReader("tenant,host\nacme, API.Example.com.\nacme,api.example.com\nbeta,10.0.0.1\nbeta\n"))
+	if err != nil || len(ts) != 1 || ts[0].Host != "api.example.com" || len(skipped) != 2 {
+		t.Fatalf("%v %v %v", ts, skipped, err)
+	}
+	prev, err := ReadPrevious([]byte(`[{"tenant":"acme","host":"api.example.com","verdict":"fail"}]`))
+	if err != nil || prev["acme|api.example.com"].Verdict != "fail" {
+		t.Fatal(prev, err)
+	}
+	if _, err := ReadPrevious([]byte(`{`)); err == nil {
+		t.Fatal("bad JSON accepted")
+	}
+	// A name that stops answering is worse than any verdict.
+	_, s := Run(context.Background(), fake{"api.example.com": ""}, ts, 1, prev)
+	if len(s.Worsened) != 1 || s.ByVerdict["no-result"] != 1 {
+		t.Fatalf("%+v", s)
+	}
+}

@@ -148,6 +148,19 @@ func TestIPv6NotProbedInStage0(t *testing.T) {
 	}
 }
 
+// From Stage 1, with the egress-only gateway in place, IPv6 addresses are
+// probed too: three offers to each address of each family. (The dialer in
+// these tests sends every address to the local server.)
+func TestIPv6ProbedInStage1(t *testing.T) {
+	p := newPKI(t, "shop.example.com", elliptic.P384())
+	c := checker(p.store, serve(t, &tls.Config{Certificates: []tls.Certificate{p.cert}}))
+	c.Resolver, c.IPv6 = dual{}, true
+	rep := c.Check(context.Background(), "shop.example.com")
+	if len(rep.NotProbed) != 0 || len(rep.Addresses) != 2 || len(rep.Results) != 6 || rep.Verdict != "pass" {
+		t.Fatalf("addresses %v, not probed %v, results %d, verdict %q", rep.Addresses, rep.NotProbed, len(rep.Results), rep.Verdict)
+	}
+}
+
 func TestPerTargetLimit(t *testing.T) {
 	// Many names can point at one address (a CDN, a shared host). The
 	// per-address limit caps handshakes to it whatever name is asked for.

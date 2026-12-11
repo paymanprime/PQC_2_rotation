@@ -6,13 +6,13 @@ package main
 
 import (
 	"context"
-	"encoding/csv"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,9 +26,6 @@ import (
 	"github.com/paymanprime/rotation_pqc/internal/collect"
 	"github.com/paymanprime/rotation_pqc/internal/deadline"
 	"github.com/paymanprime/rotation_pqc/internal/evidence"
-	"github.com/paymanprime/rotation_pqc/internal/guard"
-	"github.com/paymanprime/rotation_pqc/internal/limit"
-	"github.com/paymanprime/rotation_pqc/internal/probe"
 	"github.com/paymanprime/rotation_pqc/internal/queue"
 	"github.com/paymanprime/rotation_pqc/internal/sweep"
 	"github.com/paymanprime/rotation_pqc/internal/template"
@@ -202,11 +199,22 @@ func cmdScan(args []string, stdout, stderr io.Writer) error {
 
 func stateDir(root, id string) string { return filepath.Join(root, ".autopilot", id) }
 
+// state is what fix keeps in .autopilot/ID/change.json: the change, and the
+// hash of each file as fix wrote it, so rollback can tell whether anyone
+// has edited the file since.
+type state struct {
+	template.Change
+	Written map[string]string `json:"written_sha256,omitempty"`
+}
+
+func sha(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
+
 func saveChange(root string, c template.Change) error {
 	dir := stateDir(root, c.FindingID)
 	if err := os.MkdirAll(dir, 0o755); err != nil { // a command-only change has no files to create it
 		return err
 	}
+	st := state{Change: c, Written: map[string]string{}}
 	for _, f := range c.Files {
 		p := filepath.Join(dir, "before", f.Path)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -215,32 +223,33 @@ func saveChange(root string, c template.Change) error {
 		if err := os.WriteFile(p, []byte(f.Before), 0o600); err != nil {
 			return err
 		}
+		st.Written[f.Path] = sha(f.After)
 	}
-	b, _ := json.MarshalIndent(c, "", "  ")
+	b, _ := json.MarshalIndent(st, "", "  ")
 	return os.WriteFile(filepath.Join(dir, "change.json"), b, 0o644)
 }
 
-func loadChange(root, id string) (template.Change, error) {
-	var c template.Change
+func loadChange(root, id string) (state, error) {
+	var st state
 	b, err := os.ReadFile(filepath.Join(stateDir(root, id), "change.json"))
 	if err != nil {
-		return c, fmt.Errorf("no change for %s: run fix first", id)
+		return st, fmt.Errorf("no change for %s: run fix first", id)
 	}
-	if err := json.Unmarshal(b, &c); err != nil {
-		return c, err
+	if err := json.Unmarshal(b, &st); err != nil {
+		return st, err
 	}
-	for i := range c.Files {
-		before, err := os.ReadFile(filepath.Join(stateDir(root, id), "before", c.Files[i].Path))
+	for i := range st.Files {
+		before, err := os.ReadFile(filepath.Join(stateDir(root, id), "before", st.Files[i].Path))
 		if err != nil {
-			return c, err
+			return st, err
 		}
-		after, err := os.ReadFile(filepath.Join(root, c.Files[i].Path))
+		after, err := os.ReadFile(filepath.Join(root, st.Files[i].Path))
 		if err != nil {
-			return c, err
+			return st, err
 		}
-		c.Files[i].Before, c.Files[i].After = string(before), string(after)
+		st.Files[i].Before, st.Files[i].After = string(before), string(after)
 	}
-	return c, nil
+	return st, nil
 }
 
 func cmdFix(args []string, stdout, stderr io.Writer) error {
@@ -267,6 +276,9 @@ func cmdFix(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("finding %s: nothing is known about this CA's chain for %s; probe the served chain or measure in the lab first, or pass -target", id, it.Finding.KeyType)
 	case it.Status == "compliant":
 		return fmt.Errorf("finding %s is already compliant", id)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir(c.root, id), "change.json")); err == nil {
+		return fmt.Errorf("finding %s already has a change in %s; verify it, or roll it back before making another", id, stateDir(c.root, id))
 	}
 	ch, err := template.Make(c.root, it)
 	if err != nil {
@@ -324,7 +336,8 @@ func baseline(root string, ch template.Change) (string, error) {
 }
 
 func runVerify(c *common, id string) (queue.Item, template.Change, []verify.Result, error) {
-	ch, err := loadChange(c.root, id)
+	st, err := loadChange(c.root, id)
+	ch := st.Change
 	if err != nil {
 		return queue.Item{}, ch, nil, err
 	}
@@ -449,20 +462,36 @@ func cmdEvidence(args []string, stdout, stderr io.Writer) error {
 
 func cmdRollback(args []string, stdout, stderr io.Writer) error {
 	var id string
-	fs, c, now := flags("rollback", stderr, func(fs *flag.FlagSet) { fs.StringVar(&id, "finding", "", "finding ID") })
+	var force bool
+	fs, c, now := flags("rollback", stderr, func(fs *flag.FlagSet) {
+		fs.StringVar(&id, "finding", "", "finding ID")
+		fs.BoolVar(&force, "force", false, "restore even if a file was edited after fix")
+	})
 	if err := c.parse(fs, now, args); err != nil {
 		return err
 	}
-	ch, err := loadChange(c.root, id)
+	st, err := loadChange(c.root, id)
 	if err != nil {
 		return err
 	}
-	for _, f := range ch.Files {
+	// Restoring a file someone has edited since fix would silently discard
+	// their edit; say which file and stop unless told otherwise.
+	for _, f := range st.Files {
+		if want, ok := st.Written[f.Path]; ok && sha(f.After) != want && !force {
+			return fmt.Errorf("%s has changed since fix wrote it; restore it by hand, or pass -force to discard the edit", f.Path)
+		}
+	}
+	for _, f := range st.Files {
 		if err := os.WriteFile(filepath.Join(c.root, f.Path), []byte(f.Before), 0o644); err != nil {
 			return err
 		}
 		fmt.Fprintln(stdout, "restored", f.Path)
 	}
+	// The change is undone, so its state goes too and fix can run again.
+	if err := os.RemoveAll(stateDir(c.root, id)); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "change %s rolled back\n", id)
 	return nil
 }
 
@@ -483,26 +512,16 @@ func cmdSweep(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	recs, err := csv.NewReader(f).ReadAll()
+	ts, skipped, err := sweep.ReadTargets(f)
 	f.Close()
 	if err != nil {
 		return err
 	}
-	var ts []sweep.Target
-	for _, r := range recs {
-		if len(r) < 2 || r[0] == "tenant" {
-			continue
-		}
-		h, err := guard.NormalizeHost(r[1])
-		if err != nil {
-			fmt.Fprintf(stderr, "skipping %q: %v\n", r[1], err)
-			continue
-		}
-		ts = append(ts, sweep.Target{Tenant: r[0], Host: h})
+	for _, s := range skipped {
+		fmt.Fprintln(stderr, "skipping", s)
 	}
 	previous := map[string]sweep.Row{}
 	if prev != "" {
-		var rows []sweep.Row
 		b, err := os.ReadFile(prev)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
@@ -510,25 +529,16 @@ func cmdSweep(args []string, stdout, stderr io.Writer) error {
 		case err != nil:
 			return err
 		default:
-			if err := json.Unmarshal(b, &rows); err != nil {
+			if previous, err = sweep.ReadPrevious(b); err != nil {
 				return err
 			}
-		}
-		for _, r := range rows {
-			previous[r.Tenant+"|"+r.Host] = r
 		}
 	}
 	store, err := chain.LoadChrome(chromeroots.Certs, chromeroots.Textproto)
 	if err != nil {
 		return err
 	}
-	checker := &check.Checker{Resolver: net.DefaultResolver, AddrCheck: guard.Check, Port: 443, Store: store,
-		Dialer: guard.Policy{Port: 443, Check: guard.Check}.Dialer(3 * time.Second), Offers: probe.DefaultOffers,
-		PerFamily: 2, Parallel: 6, DNSTimeout: 2 * time.Second, HandshakeTimeout: 4 * time.Second,
-		Now: time.Now, Deadline: catalogue.Chrome,
-		// Customers' own endpoints: a higher per-address budget than the public page.
-		PerTarget: limit.New(600, 120, 100000),
-		IPv6:      os.Getenv("PROBE_IPV6") == "true"}
+	checker := sweep.NewChecker(store, catalogue.Chrome, os.Getenv("PROBE_IPV6") == "1" || os.Getenv("PROBE_IPV6") == "true")
 	rows, sum := sweep.Run(context.Background(), checker, ts, parallel, previous)
 	b, _ := json.MarshalIndent(rows, "", "  ")
 	if err := os.WriteFile(out, b, 0o644); err != nil {
