@@ -4,108 +4,114 @@ The Classical-Crypto Triage and Rotation Autopilot, built stage by stage
 from the plans of December 2026. This repository holds the product's code,
 its infrastructure and its delivery pipeline.
 
-**Current stage: Stage 0, the public self-check.** A page and a JSON
-endpoint that say, in a few seconds and without signing in, whether a site's
-certificate chain will survive Chrome's distrust of CA certificates with
-ECDSA P-256 keys on 15 March 2027, and whether the server negotiates
-post-quantum key exchange. Stage 0 also lays the platform every later stage
-stands on: the repository, CI, the AWS accounts and guardrails, and the
-deploy path.
+**Current stage: Stage 1, the certificate wedge.** From 15 March 2027
+Chrome stops trusting certificate chains that include a CA certificate with
+an ECDSA P-256 key. Stage 1 adds, to the public self-check of Stage 0:
 
-## What the check does
-
-For a hostname it resolves the name, makes up to six TLS handshakes (three
-key-exchange offers to each of up to two IPv4 addresses) from one published
-egress address, rebuilds every certificate path to the Chrome Root Store,
-and gives one of six verdicts:
-
-| Verdict | Meaning on the deadline |
-|---|---|
-| pass | Chrome will accept the chain |
-| pass-with-warning | A compliant path exists, but the server also sends a certificate that forms a P-256 path |
-| at-risk | A compliant path exists only through a certificate the server does not send |
-| incomplete | The served certificates do not reach a Chrome root |
-| fail | No compliant path; Chrome will reject the site |
-| not-valid-now | The chain already fails for another reason |
-
-The rules are in `internal/chain/analyze.go` and follow Section 3.3 of the
-Stage 0 plan; every page also lists what the check cannot know.
+- **`autopilot`**, a command-line tool design partners run on their own
+  repositories. It finds every certificate whose issuance a file controls
+  (certbot, acme.sh, lego, Caddy, Traefik, cert-manager, Terraform and
+  CloudFormation ACM, `aws acm describe-certificate`), dates each against the
+  deadline, writes the change, verifies it, rolls it back exactly, and keeps
+  an evidence record. Releases are signed with ML-DSA-65 and Sigstore.
+- **E-mail alerts** on the self-check: double opt-in, an hourly re-check of
+  each watched name, a message when its result changes and reminders while
+  it is not passing.
+- **Deadline-day tooling**: a scheduled sweep of every design partner's
+  names that reports what got worse.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `cmd/selfcheck` | The web service: routes, limits, cache, pages, configuration |
-| `internal/probe` | One TLS handshake per offer, read from the wire and cross-checked with `crypto/tls` |
-| `internal/chain` | Verdicts; P-256 detection; the Chrome Root Store loader and its pinned copy |
-| `internal/guard` | Input normalisation and the address guard that keeps probes off private networks |
-| `internal/check` | One check end to end |
-| `internal/limit` | Keyed token buckets |
-| `cmd/validate` | Staging validation: fixtures, the 1,000-name breadth run, the load test |
-| `cmd/ccadb-pem` | Builds the known-intermediates bundle from a CCADB report |
-| `scripts/` | Root store pin and verify, the post-deploy smoke test, the independent agreement check |
-| `deploy/terraform/` | `org` (organisation, guardrails, trail, staff access), `bootstrap` (per-account state and CI roles), `images` (registry), `stage0` (the service) |
-| `.github/` | CI, deploy, the daily root store watch, Dependabot |
-| `docs/` | AWS bootstrap, launch checklist, runbooks, notes on this stage |
+| `cmd/autopilot` | The command-line tool: `scan`, `fix`, `verify`, `evidence`, `rollback`, `sweep`, `deadline` |
+| `cmd/selfcheck` | The self-check service (with alert sign-up when `DATABASE_URL` is set) |
+| `cmd/alerts` | The alerts service: re-checks, alerts, the outbox, retention |
+| `cmd/migrate` | Database migrations, the application role, opt-outs |
+| `cmd/sweeptask` | The scheduled deadline-day sweep |
+| `cmd/validate`, `cmd/ccadb-pem` | Stage 0 validation and the known-intermediates bundle |
+| `internal/collect`, `deadline`, `catalogue`, `queue`, `template`, `verify`, `evidence`, `yamlite` | The tool: collectors, deadline model, chain catalogue, ranking, changes, V1/V7/V8, evidence |
+| `internal/selfcheck` | The self-check's server, pages, sign-up and internal API |
+| `internal/alerts`, `alertsvc` | Alert scheduling and links; the alerts service's work |
+| `internal/schema`, `pgstore`, `pgtest` | Migrations; the PostgreSQL store; test databases |
+| `internal/awssig`, `sesmail`, `s3obj` | SigV4 signing and the two AWS calls we make (SES, S3), standard library only |
+| `internal/probe`, `chain`, `check`, `guard`, `limit`, `sweep` | Handshakes, verdicts, one check, the address guard, limits, the sweep |
+| `third_party/pq` | `github.com/lib/pq` v1.12.3, copied unchanged (see its README) |
+| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0`, `stage1` (the service now) |
+| `scripts/` | Rollout, smoke test, sweep, opt-outs, releases, root store and third-party checks, scratch PostgreSQL |
+| `docs/` | Bootstrap, runbooks, deadline day, launch checklist, notes on each stage |
 
-The service uses only the Go standard library: `go.mod` has no
-requirements.
+The only third-party Go code is the PostgreSQL driver, imported by the
+programs and the tests; library code uses `database/sql`.
 
 ## Run it
 
-Needs Go 1.27.
+Needs Go 1.27; the database tests need PostgreSQL 16's server binaries and a
+user other than root.
 
 ```sh
 go vet ./...
+eval "$(scripts/pgtest.sh start)"      # a scratch PostgreSQL; without it, database tests skip
 go test -race -count=1 ./...
+scripts/pgtest.sh stop
+scripts/release/test_release.sh        # needs Python cryptography >= 50
+```
+
+The tool, on the test repository:
+
+```sh
+go build -o autopilot ./cmd/autopilot
+./autopilot scan -now 2026-12-17 internal/collect/testdata/repo
+```
+
+The self-check, without a database (Stage 0 behaviour):
+
+```sh
 go run ./cmd/selfcheck            # listens on :8080
 curl 'localhost:8080/api/v0/check?host=www.example.com'
 ```
 
-The Python agreement check has its own tests:
+## Configuration of the self-check
 
-```sh
-pip install -r scripts/validate/requirements.txt
-python3 -m unittest discover -s scripts/validate
-```
-
-## Configuration
-
-Everything is read from the environment at start-up; bad values stop the
-process. Defaults are the production values of the Stage 0 plan.
+Read from the environment at start-up; bad values stop the process.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DEADLINE` | `2027-03-15T00:00:00Z` | Chrome's enforcement date, shown on every page |
 | `TRUST_XFF` | `0` | `1` behind the load balancer: the client is the rightmost `X-Forwarded-For` entry |
-| `OPT_OUT_DOMAINS` | | Domains (and subdomains) never checked |
-| `CLIENT_PER_MIN`, `CLIENT_BURST` | 10, 5 | Checks per client address |
+| `OPT_OUT_DOMAINS` | | Domains (and subdomains) never checked; the database list adds to it |
+| `CLIENT_PER_MIN`, `CLIENT_BURST` | 10, 5 | Checks and sign-ups per client address |
 | `HOST_PER_MIN`, `HOST_BURST` | 2, 2 | Fresh checks per hostname |
 | `TARGET_PER_MIN`, `TARGET_BURST` | 60, 30 | Handshakes per target address, across all names |
 | `MAX_INFLIGHT` | 64 | Concurrent checks per task |
-| `CACHE_TTL` | `5m` | Result cache; `0s` disables it and the sharing of concurrent checks of one name (load tests only) |
+| `CACHE_TTL` | `5m` | Result cache; `0s` disables it (load tests only) |
 | `CHECK_TIMEOUT` | `8s` | Hard limit for one check |
+| `PROBE_IPV6` | `0` | `1` to probe IPv6 addresses (Stage 1, with the egress-only gateway) |
+| `INTERNAL_ADDR` | | Address of the internal check API for the alerts service (`:9090`) |
+| `DATABASE_URL` | | `postgres://...`: enables sign-up, shared limits and the database opt-out list |
+| `BASE_URL`, `LINK_KEY` | | Required with `DATABASE_URL`: the site's origin, and the key that signs links (32+ characters) |
+| `CONFIRM_PER_HOUR` | 200 | Confirmation e-mails per hour, for the whole service |
 | `USE_KNOWN_INTERMEDIATES` | `0` | Load the embedded CCADB intermediates (after the data terms review) |
-| `PROBE_EGRESS_IP`, `PROBE_EGRESS_NAME`, `ABUSE_EMAIL`, `SITE_NAME` | | Text for the public pages |
+| `PROBE_EGRESS_IP`, `PROBE_EGRESS_NAME`, `PROBE_EGRESS_IPV6`, `ABUSE_EMAIL`, `SITE_NAME` | | Text for the public pages; the IPv6 prefix is also refused as a target |
 | `LISTEN_ADDR` | `:8080` | |
 
 ## Deploying
 
-Deployment needs an AWS organisation, which does not exist yet.
 [`docs/bootstrap-aws.md`](docs/bootstrap-aws.md) goes from nothing to a
-running staging and production service; until its last step sets the
+running staging and production service. Until its last step sets the
 repository variable `DEPLOY_ENABLED`, the deploy workflow does nothing.
-After that, every merge to `main` builds one signed image, deploys it to
-staging, runs the smoke test, waits for a person's approval and deploys the
-same digest to production.
+After that, every merge to `main` builds four signed images, rolls them out
+to staging (infrastructure, then migrations, then the new images), runs the
+smoke test, waits for a person's approval and does the same in production.
+Releases of the tool are made by pushing a `v*` tag, once
+`RELEASE_ENABLED` is set.
 
-Before the public launch, work through
-[`docs/launch-checklist.md`](docs/launch-checklist.md): the exit criteria
-for milestone M1 and how to show each is met. Operations are in
-[`docs/runbooks.md`](docs/runbooks.md).
+Operations: [`docs/runbooks.md`](docs/runbooks.md) and
+[`docs/deadline-day.md`](docs/deadline-day.md).
 
 ## Status
 
-[`docs/stage0.md`](docs/stage0.md) records what Stage 0 built, what was
-verified and how, what needs the AWS accounts, and where the code departs
-from the Stage 0 plan.
+[`docs/stage1.md`](docs/stage1.md) records what Stage 1 built, how it was
+verified, where it departs from the Stage 1 plan and what still needs the
+AWS accounts, the network or people. [`docs/stage0.md`](docs/stage0.md)
+does the same for Stage 0.

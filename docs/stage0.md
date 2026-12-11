@@ -1,5 +1,9 @@
 # Stage 0: what was built, what was verified, what is left
 
+> From Stage 1 the self-check's server code is in `internal/selfcheck`
+> (it was `cmd/selfcheck`), and `deploy/terraform/stage1` replaces
+> `stage0` on the same state. See [`stage1.md`](stage1.md).
+
 Stage 0 of the build plan (Section 9) and the Stage 0 plan of 10 December
 2026: the public self-check and the platform skeleton, milestone M1 on
 22 December 2026.

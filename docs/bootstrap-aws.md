@@ -87,7 +87,7 @@ The bootstrap state is local the first time. Keep it with the account:
 aws s3 cp terraform.tfstate s3://<that-account-state-bucket>/bootstrap/terraform.tfstate
 ```
 
-## 5. Image registry
+## 5. Image registry and release key
 
 In the production account, from `deploy/terraform/images`:
 
@@ -96,18 +96,32 @@ terraform init -backend-config="bucket=<prod-state-bucket>" -backend-config="key
 terraform apply -var staging_account_id=<staging account id>
 ```
 
-The repository has immutable tags and scans each image on push; staging may
-pull from it.
+This creates four repositories (`selfcheck`, `selfcheck-alerts`,
+`selfcheck-migrate`, `selfcheck-sweep`) with immutable tags and scanning on
+push, which staging may pull from; and the ML-DSA-65 key that signs
+releases of the command-line tool, with the `release-signer` role that only
+the `release` environment can assume. Publish the key's public half in a
+reviewed commit before the first release:
+
+```sh
+aws kms get-public-key --key-id alias/autopilot-release-mldsa65 \
+  --query PublicKey --output text | base64 -d > keys/release-mldsa65.der
+```
+
+The `ci-images` role made by `bootstrap` (step 4, production) may push to
+the four repositories; re-apply `bootstrap` in production after pulling
+Stage 1.
 
 ## 6. GitHub settings
 
 In the repository's settings:
 
-1. **Environments.** Create three:
+1. **Environments.** Create four:
    - `images`: deployment branches limited to `main`.
    - `staging`: no reviewers.
    - `production`: required reviewers (at least one person), deployment
      branches limited to `main`.
+   - `release`: required reviewers, deployment tags limited to `v*`.
 2. **Variables** (Settings, Secrets and variables, Actions, Variables). No
    secrets are needed: AWS access is through OpenID Connect.
 
@@ -126,21 +140,25 @@ In the repository's settings:
    | `production` | `DOMAIN` | `check.example.com` |
    | `production` | `ZONE_ID` | production hosted zone ID |
    | `production` | `ALERT_EMAIL`, `ABUSE_EMAIL` | addresses |
+   | `release` | `AWS_RELEASE_ROLE_ARN` | `release-signer` role ARN (production) |
+   | repository | `RELEASE_ENABLED` | `true` once `keys/release-mldsa65.der` is committed |
 
 3. **Actions, General:** allow GitHub Actions to create pull requests (the
    daily root store watch opens one when the store changes).
    **Security:** turn on private vulnerability reporting (`SECURITY.md`
    points reporters to it).
 4. **Rules for `main`:** require a pull request, the CI checks (`go`,
-   `python`, `rootstore`, the four `terraform` jobs, `image`) and signed
+   `python`, `rootstore`, the five `terraform` jobs, `image`) and signed
    commits. With more than one engineer, require one review.
 
 ## 7. First deploy
 
 Set the repository variable `DEPLOY_ENABLED` to `true`, then run the
 **deploy** workflow on `main` (Actions, deploy, Run workflow). It builds and
-signs the image, applies staging, waits for the service to settle, runs the
-smoke test, waits for approval and does the same in production.
+signs the four images, rolls out staging (`scripts/rollout.sh`:
+infrastructure with the running images, then the migration task, then the
+new images), runs the smoke test, waits for approval and does the same in
+production.
 
 The first apply in each account takes longer: certificates are validated
 through DNS and the load balancer comes up. Afterwards:
@@ -149,8 +167,12 @@ through DNS and the load balancer comes up. Afterwards:
   alarms reach no one until it is confirmed.
 - The incomplete-chain fixture in staging needs about five minutes after the
   apply to get its certificate.
-- `terraform output` in `deploy/terraform/stage0` shows the egress address
-  and its reverse name, which the about page also shows.
+- `terraform output` in `deploy/terraform/stage1` shows the egress
+  addresses, the IPv6 prefix and the reverse name, which the about page also
+  shows, and the sweep bucket.
+- SES starts in the sandbox: request production access
+  ([`runbooks.md`](runbooks.md#ses-production-access)) before announcing
+  alerts.
 
 Then work through [`launch-checklist.md`](launch-checklist.md).
 
@@ -161,3 +183,7 @@ At list prices, about $119 a month for production and $94 for staging
 fixtures exist (two small load balancers, a `t4g.nano` instance and its
 address). Set `fixtures = false` in `env/staging.tfvars` after the launch
 validation to remove them.
+
+Stage 1 adds about $107 a month in production and $25 in staging (Stage 1
+plan, Table 14): the second NAT gateway and the database are two thirds of
+it; the alerts task, secrets, SES, Cloud Map and the release key the rest.
