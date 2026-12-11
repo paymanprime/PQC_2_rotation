@@ -105,12 +105,18 @@ type SSHPeer struct {
 	Kex   string
 }
 
-var reKex = regexp.MustCompile(`kex: algorithm: (\S+)`)
+var (
+	reKex     = regexp.MustCompile(`kex: algorithm: (\S+)`)
+	reHostKey = regexp.MustCompile(`kex: host key algorithm: (\S+)`)
+	reCipher  = regexp.MustCompile(`kex: (server->client|client->server) cipher: (\S+) MAC: (\S+) compression: (\S+)`)
+)
 
 type SSHResult struct {
-	OK  bool   `json:"ok"`
-	Kex string `json:"kex,omitempty"`
-	Err string `json:"error,omitempty"`
+	OK      bool   `json:"ok"`
+	Kex     string `json:"kex,omitempty"`
+	HostKey string `json:"host_key,omitempty"`
+	Ciphers string `json:"ciphers,omitempty"` // both directions: cipher, MAC, compression
+	Err     string `json:"error,omitempty"`
 }
 
 func (p SSHPeer) Connect(ctx context.Context, addr string) SSHResult {
@@ -129,6 +135,14 @@ func (p SSHPeer) Connect(ctx context.Context, addr string) SSHResult {
 	if m := reKex.FindStringSubmatch(s); m != nil {
 		r.Kex = m[1]
 	}
+	if m := reHostKey.FindStringSubmatch(s); m != nil {
+		r.HostKey = m[1]
+	}
+	var cs []string
+	for _, m := range reCipher.FindAllStringSubmatch(s, -1) {
+		cs = append(cs, m[1]+" "+m[2]+" "+m[3]+" "+m[4])
+	}
+	r.Ciphers = strings.Join(cs, "; ")
 	// Key exchange finished if the client got as far as authentication.
 	r.OK = r.Kex != "" && (strings.Contains(s, "SSH2_MSG_NEWKEYS received") || strings.Contains(s, "Authentications that can continue"))
 	if !r.OK {

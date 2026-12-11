@@ -62,6 +62,37 @@ func TestRun(t *testing.T) {
 		}
 	}
 	t.Logf("changes by template: %v", kinds)
+	// Each key-exchange change names the server version its lab run must
+	// cover: from the answers, from the module's image, or the policy pair.
+	for _, c := range res.Changes {
+		var want string
+		switch strings.SplitN(c.Template, "@", 2)[0] {
+		case "kex/nginx":
+			want = "openssl 3.5"
+		case "kex/sshd":
+			want = "openssh 9.6"
+		case "kex/go-mod", "kex/go-source":
+			want = "go 1.24" // svc/Dockerfile: FROM golang:1.24
+		case "kex/elb-terraform":
+			if !strings.HasPrefix(c.Server, "elb ELBSecurityPolicy-") || !strings.Contains(c.Server, " -> ELBSecurityPolicy-") {
+				t.Errorf("%s: server %q", c.Template, c.Server)
+			}
+			continue
+		case "kex/go-env":
+			if c.Server != "go 1.24" && c.Server != "unknown" { // a Dockerfile names its build; a manifest does not
+				t.Errorf("%s: server %q", c.Template, c.Server)
+			}
+			continue
+		default:
+			if c.Server != "" {
+				t.Errorf("%s: certificate change with a server %q", c.Template, c.Server)
+			}
+			continue
+		}
+		if c.Server != want {
+			t.Errorf("%s: server %q, want %q", c.Template, c.Server, want)
+		}
+	}
 	for _, want := range []string{"kex/nginx", "kex/elb-terraform", "kex/sshd", "kex/go-mod", "kex/go-source", "kex/go-env", "cert/certbot", "cert/acm-terraform"} {
 		if kinds[want] == 0 {
 			t.Errorf("no %s change", want)

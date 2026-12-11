@@ -1,0 +1,72 @@
+{
+  "schema": "autopilot.labrun/1",
+  "id": "2026-12-11.sshd-1.openssh-9.6.sandbox",
+  "template": "kex/sshd@1",
+  "server": "openssh 9.6",
+  "server_detail": "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20",
+  "where": "sandbox",
+  "tool": "labrun/1",
+  "started": "2026-12-11T21:35:50.543117026Z",
+  "finished": "2026-12-11T21:35:51.499282698Z",
+  "baseline": "KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256",
+  "candidate": "KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256",
+  "peers": [
+    {
+      "name": "ssh default",
+      "version": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+      "baseline": "curve25519-sha256, 1099 server bytes before encryption",
+      "candidate": "sntrup761x25519-sha512@openssh.com, 2171 server bytes before encryption",
+      "rollback": "curve25519-sha256, 1099 server bytes before encryption"
+    },
+    {
+      "name": "ssh curve25519-sha256 only",
+      "version": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+      "baseline": "curve25519-sha256, 1099 server bytes before encryption",
+      "candidate": "curve25519-sha256, 1131 server bytes before encryption",
+      "rollback": "curve25519-sha256, 1099 server bytes before encryption"
+    },
+    {
+      "name": "ssh ecdh-sha2-nistp256 only",
+      "version": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+      "baseline": "ecdh-sha2-nistp256, 1131 server bytes before encryption",
+      "candidate": "ecdh-sha2-nistp256, 1163 server bytes before encryption",
+      "rollback": "ecdh-sha2-nistp256, 1131 server bytes before encryption"
+    },
+    {
+      "name": "ssh sntrup761x25519-sha512@openssh.com only",
+      "version": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024",
+      "baseline": "refused: Unable to negotiate with 127.0.0.1 port 35185: no matching key exchange method found. Their offer: curve25519-sha256,ecdh-sha2-nistp256,ext-info-s,kex-strict-s-v00@openssh.com",
+      "candidate": "sntrup761x25519-sha512@openssh.com, 2171 server bytes before encryption",
+      "rollback": "refused: Unable to negotiate with 127.0.0.1 port 44473: no matching key exchange method found. Their offer: curve25519-sha256,ecdh-sha2-nistp256,ext-info-s,kex-strict-s-v00@openssh.com"
+    }
+  ],
+  "properties": [
+    {
+      "name": "V2",
+      "pass": true,
+      "detail": "negotiates the target: 2 of 2 hybrid-capable peers negotiated a hybrid key exchange"
+    },
+    {
+      "name": "V3",
+      "pass": true,
+      "detail": "preserves compatibility: all 4 peers"
+    },
+    {
+      "name": "V5",
+      "pass": true,
+      "detail": "changes nothing else: all 4 peers"
+    },
+    {
+      "name": "V6",
+      "pass": true,
+      "detail": "stays within budget: all 4 peers"
+    },
+    {
+      "name": "V8",
+      "pass": true,
+      "detail": "rolls back exactly: all 4 peers"
+    }
+  ],
+  "pass": true,
+  "digest": "b05ad4acb5969628b08b3ed1262477d7df8c55ce7da947f0ab58874dc8f21208"
+}

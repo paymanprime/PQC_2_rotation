@@ -63,9 +63,15 @@ func TestEmbedded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(g.All()) == 0 {
+		t.Fatal("no runs embedded")
+	}
 	for _, r := range g.All() {
-		if r.Template == "" || r.Server == "" || len(r.Peers) == 0 {
+		if r.Template == "" || r.Server == "" || len(r.Peers) == 0 || !r.Pass {
 			t.Errorf("run %s: %+v", r.ID, r)
+		}
+		if _, err := files.ReadFile("runs/" + r.ID + ".json"); err != nil {
+			t.Errorf("run %s is not in a file named after it", r.ID)
 		}
 		t.Logf("%s: %s on %s, %d peers, pass=%v", r.ID, r.Template, r.Server, len(r.Peers), r.Pass)
 	}

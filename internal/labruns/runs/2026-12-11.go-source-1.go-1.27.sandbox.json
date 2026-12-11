@@ -1,0 +1,93 @@
+{
+  "schema": "autopilot.labrun/1",
+  "id": "2026-12-11.go-source-1.go-1.27.sandbox",
+  "template": "kex/go-source@1",
+  "server": "go 1.27",
+  "server_detail": "go1.27.5 linux/amd64",
+  "where": "sandbox",
+  "tool": "labrun/1",
+  "started": "2026-12-11T21:35:44.792961298Z",
+  "finished": "2026-12-11T21:35:47.662468733Z",
+  "baseline": "go.mod: go 1.27; CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}",
+  "candidate": "go.mod: go 1.27; CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}",
+  "peers": [
+    {
+      "name": "go1.27.5 default groups",
+      "version": "go1.27.5",
+      "baseline": "TLS 1.3 X25519",
+      "candidate": "TLS 1.3 X25519MLKEM768",
+      "rollback": "TLS 1.3 X25519"
+    },
+    {
+      "name": "go1.27.5 pre-1.24 default groups",
+      "version": "go1.27.5",
+      "baseline": "TLS 1.3 X25519",
+      "candidate": "TLS 1.3 X25519",
+      "rollback": "TLS 1.3 X25519"
+    },
+    {
+      "name": "go1.27.5 X25519 only",
+      "version": "go1.27.5",
+      "baseline": "TLS 1.3 X25519",
+      "candidate": "TLS 1.3 X25519",
+      "rollback": "TLS 1.3 X25519"
+    },
+    {
+      "name": "go1.27.5 P-256 only",
+      "version": "go1.27.5",
+      "baseline": "TLS 1.3 P-256",
+      "candidate": "TLS 1.3 P-256",
+      "rollback": "TLS 1.3 P-256"
+    },
+    {
+      "name": "go1.27.5 X25519MLKEM768 only",
+      "version": "go1.27.5",
+      "baseline": "refused: remote error: tls: handshake failure",
+      "candidate": "TLS 1.3 X25519MLKEM768",
+      "rollback": "refused: remote error: tls: handshake failure"
+    },
+    {
+      "name": "openssl s_client default groups",
+      "version": "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)",
+      "baseline": "TLS 1.3 X25519",
+      "candidate": "TLS 1.3 X25519",
+      "rollback": "TLS 1.3 X25519"
+    },
+    {
+      "name": "openssl s_client P-256",
+      "version": "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)",
+      "baseline": "TLS 1.3 P-256",
+      "candidate": "TLS 1.3 P-256",
+      "rollback": "TLS 1.3 P-256"
+    }
+  ],
+  "properties": [
+    {
+      "name": "V2",
+      "pass": true,
+      "detail": "negotiates the target: 2 of 2 hybrid-capable peers negotiated a hybrid group"
+    },
+    {
+      "name": "V3",
+      "pass": true,
+      "detail": "preserves compatibility: all peers"
+    },
+    {
+      "name": "V5",
+      "pass": true,
+      "detail": "changes nothing else: all peers"
+    },
+    {
+      "name": "V6",
+      "pass": true,
+      "detail": "stays within budget: all peers"
+    },
+    {
+      "name": "V8",
+      "pass": true,
+      "detail": "rolls back exactly: all peers"
+    }
+  ],
+  "pass": true,
+  "digest": "c9a35200c71faa4b2c81c1f68930abfd2a92d1e4f9f5bd513dfa01de7992fa71"
+}
