@@ -1,3 +1,17 @@
+locals {
+  probe_name = "probe.${var.domain}"
+  # Configuration as environment, changed only through Terraform. Defaults
+  # for everything not set here are in cmd/selfcheck/config.go.
+  app_environment = merge({
+    TRUST_XFF         = "1"
+    SITE_NAME         = var.site_name
+    PROBE_EGRESS_IP   = aws_eip.egress.public_ip
+    PROBE_EGRESS_NAME = local.probe_name
+    ABUSE_EMAIL       = var.abuse_email
+    OPT_OUT_DOMAINS   = join(" ", var.opt_out_domains)
+  }, var.deadline == "" ? {} : { DEADLINE = var.deadline }, var.app_env)
+}
+
 resource "aws_ecs_cluster" "this" {
   name = "selfcheck-${var.env}"
   setting {
@@ -10,6 +24,8 @@ resource "aws_cloudwatch_log_group" "app" {
   name              = "/selfcheck/${var.env}"
   retention_in_days = 30
 }
+
+output "service_name" { value = aws_ecs_service.app.name }
 
 # The execution role pulls the image and writes logs. There is deliberately
 # no task role: the container holds no AWS credentials, so even a request
@@ -45,7 +61,7 @@ resource "aws_ecs_task_definition" "app" {
     readonlyRootFilesystem = true
     user                   = "65532:65532"
     portMappings           = [{ containerPort = 8080, protocol = "tcp" }]
-    environment            = [{ name = "TRUST_XFF", value = "1" }]
+    environment            = [for k, v in local.app_environment : { name = k, value = v }]
     linuxParameters        = { capabilities = { drop = ["ALL"] }, initProcessEnabled = true }
     logConfiguration = {
       logDriver = "awslogs"
@@ -99,6 +115,8 @@ resource "aws_ecs_service" "app" {
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
   health_check_grace_period_seconds  = 15
+  propagate_tags                     = "SERVICE"
+  enable_execute_command             = false
   deployment_circuit_breaker {
     enable   = true
     rollback = true
@@ -120,7 +138,7 @@ resource "aws_appautoscaling_target" "app" {
   resource_id        = "service/${aws_ecs_cluster.this.name}/${aws_ecs_service.app.name}"
   scalable_dimension = "ecs:service:DesiredCount"
   min_capacity       = var.desired_tasks
-  max_capacity       = 6
+  max_capacity       = var.max_tasks
 }
 
 resource "aws_appautoscaling_policy" "cpu" {
@@ -136,3 +154,5 @@ resource "aws_appautoscaling_policy" "cpu" {
     }
   }
 }
+
+output "cluster_name" { value = aws_ecs_cluster.this.name }

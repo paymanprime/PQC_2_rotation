@@ -1,0 +1,16 @@
+{{define "title"}}About our probes | {{.Site.Name}}{{end}}
+{{define "content"}}
+<h1>About our probes</h1>
+<p>This service checks, when someone asks it to, whether a site's certificate chain will still be trusted by Chrome after {{date .Site.Deadline}}. To do that it connects to the site.</p>
+<h2>What the connections are</h2>
+<ul>
+<li>TLS handshakes to port 443 only, on the IPv4 addresses the name resolves to. No other ports and no application data: no HTTP request is ever sent.</li>
+<li>At most six handshakes per check: three key-exchange offers to each of up to two addresses. Each sends at most about 2 KB and reads only the server's first reply.</li>
+<li>Any one address receives at most 60 handshakes a minute from each of our servers, however many names point to it, and a name is checked afresh at most twice a minute.</li>
+<li>Internal, private and reserved addresses are never contacted.</li>
+</ul>
+<h2>Where they come from</h2>
+{{if .Site.EgressIP.IsValid}}<p>Every probe leaves from <strong>{{.Site.EgressIP}}</strong>{{with .Site.EgressName}}, whose reverse DNS name is <strong>{{.}}</strong>{{end}}.</p>{{else}}<p>Every probe leaves from one published address with a matching reverse DNS name.</p>{{end}}
+<h2>Opting out</h2>
+<p>{{with .Site.AbuseEmail}}To stop checks of your names, or to report a problem, write to <a href="mailto:{{.}}">{{.}}</a> from an address at the domain concerned.{{else}}To stop checks of your names, write to the abuse address of this service from an address at the domain concerned.{{end}} We add the domain and all its subdomains to our opt-out list within one working day.</p>
+{{end}}

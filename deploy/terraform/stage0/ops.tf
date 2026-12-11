@@ -1,8 +1,28 @@
+data "aws_caller_identity" "me" {}
+
+# --- Load balancer logs ------------------------------------------------------
+# Access and connection logs hold client addresses; they are kept 30 days for
+# abuse handling and then expire (the privacy page says so).
+
 resource "aws_s3_bucket" "lb_logs" {
-  bucket = "selfcheck-lb-logs-${var.env}-${data.aws_caller_identity.me.account_id}"
+  bucket        = "selfcheck-lb-logs-${var.env}-${data.aws_caller_identity.me.account_id}"
+  force_destroy = !var.deletion_protection
 }
 
-data "aws_caller_identity" "me" {}
+resource "aws_s3_bucket_public_access_block" "lb_logs" {
+  bucket                  = aws_s3_bucket.lb_logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "lb_logs" {
+  bucket = aws_s3_bucket.lb_logs.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "AES256" } # load balancer logs require SSE-S3
+  }
+}
 
 resource "aws_s3_bucket_lifecycle_configuration" "lb_logs" {
   bucket = aws_s3_bucket.lb_logs.id
@@ -14,20 +34,62 @@ resource "aws_s3_bucket_lifecycle_configuration" "lb_logs" {
   }
 }
 
+# us-east-1 predates August 2022, so log delivery is granted both to the
+# regional Elastic Load Balancing account (127311923021) and to the log
+# delivery service principal.
 resource "aws_s3_bucket_policy" "lb_logs" {
   bucket = aws_s3_bucket.lb_logs.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "logdelivery.elasticloadbalancing.amazonaws.com" }
-      Action    = "s3:PutObject"
-      Resource  = "${aws_s3_bucket.lb_logs.arn}/*"
-    }]
+    Statement = [
+      {
+        Sid       = "LoadBalancerLogDelivery"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::127311923021:root", Service = "logdelivery.elasticloadbalancing.amazonaws.com" }
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.lb_logs.arn}/*"
+      },
+      {
+        Sid       = "TLSOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [aws_s3_bucket.lb_logs.arn, "${aws_s3_bucket.lb_logs.arn}/*"]
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      },
+    ]
   })
+  depends_on = [aws_s3_bucket_public_access_block.lb_logs]
 }
 
+# --- The published egress address ---------------------------------------------
+# Every probe leaves through the NAT gateway's Elastic IP. It gets a forward
+# name and a matching reverse (PTR) name, both published on /about-probes.
+
+resource "aws_route53_record" "probe" {
+  zone_id = var.zone_id
+  name    = local.probe_name
+  type    = "A"
+  ttl     = 3600
+  records = [aws_eip.egress.public_ip]
+}
+
+resource "aws_eip_domain_name" "egress" {
+  allocation_id = aws_eip.egress.allocation_id
+  domain_name   = local.probe_name
+  depends_on    = [aws_route53_record.probe] # AWS checks the forward record first
+}
+
+# --- Alarms --------------------------------------------------------------------
+
 resource "aws_sns_topic" "alerts" { name = "selfcheck-alerts-${var.env}" }
+
+resource "aws_sns_topic_subscription" "alerts" {
+  count     = var.alert_email == "" ? 0 : 1
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
 
 locals {
   alarms = {
@@ -60,6 +122,104 @@ resource "aws_cloudwatch_metric_alarm" "this" {
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+}
+
+# Probe errors: every fresh check logs how many handshakes it made and how
+# many failed for network reasons (timeout, refused, reset, other). A TLS
+# alert is an answer, not a network failure, and is not counted.
+locals { metric_namespace = "Selfcheck/${var.env}" }
+
+resource "aws_cloudwatch_log_metric_filter" "handshakes" {
+  name           = "handshakes"
+  log_group_name = aws_cloudwatch_log_group.app.name
+  pattern        = "{ $.msg = \"check\" }"
+  metric_transformation {
+    name      = "Handshakes"
+    namespace = local.metric_namespace
+    value     = "$.handshakes"
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "handshake_network_errors" {
+  name           = "handshake-network-errors"
+  log_group_name = aws_cloudwatch_log_group.app.name
+  pattern        = "{ $.msg = \"check\" }"
+  metric_transformation {
+    name      = "HandshakeNetworkErrors"
+    namespace = local.metric_namespace
+    value     = "$.handshake_network_errors"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "probe_errors" {
+  alarm_name          = "selfcheck-${var.env}-probe-errors"
+  alarm_description   = "Over 30% of handshakes failed for network reasons for 10 minutes. Check the NAT gateway and DNS before blaming targets."
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 30
+  evaluation_periods  = 2
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
+  metric_query {
+    id          = "pct"
+    expression  = "IF(total >= 20, 100 * failed / total, 0)" # ignore quiet periods
+    label       = "Network-failed handshakes (%)"
+    return_data = true
+  }
+  metric_query {
+    id = "total"
+    metric {
+      namespace   = local.metric_namespace
+      metric_name = "Handshakes"
+      period      = 300
+      stat        = "Sum"
+    }
+  }
+  metric_query {
+    id = "failed"
+    metric {
+      namespace   = local.metric_namespace
+      metric_name = "HandshakeNetworkErrors"
+      period      = 300
+      stat        = "Sum"
+    }
+  }
+}
+
+# External uptime check: Route 53 health checkers ask the live service to
+# check the service's own name and expect "pass" (exit criterion 1, every
+# few minutes rather than only after a deploy). The verdict is among the
+# first fields of the JSON, inside the 5,120 bytes a string match reads.
+resource "aws_route53_health_check" "self" {
+  count             = var.uptime_check ? 1 : 0
+  fqdn              = var.domain
+  port              = 443
+  type              = "HTTPS_STR_MATCH"
+  resource_path     = "/api/v0/check?host=${var.domain}"
+  search_string     = "\"verdict\":\"pass\""
+  request_interval  = 30
+  failure_threshold = 3
+  tags              = { Name = "selfcheck-${var.env}-self" }
+}
+
+resource "aws_cloudwatch_metric_alarm" "uptime" {
+  count               = var.uptime_check ? 1 : 0
+  alarm_name          = "selfcheck-${var.env}-uptime"
+  alarm_description   = "The service's check of its own name did not pass. Treat as an outage."
+  namespace           = "AWS/Route53"
+  metric_name         = "HealthCheckStatus"
+  dimensions          = { HealthCheckId = aws_route53_health_check.self[0].id }
+  statistic           = "Minimum"
+  period              = 60
+  evaluation_periods  = 3
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "missing"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  ok_actions          = [aws_sns_topic.alerts.arn]
 }
 
 output "egress_ip" { value = aws_eip.egress.public_ip }
+output "egress_name" { value = local.probe_name }
+output "alerts_topic" { value = aws_sns_topic.alerts.arn }

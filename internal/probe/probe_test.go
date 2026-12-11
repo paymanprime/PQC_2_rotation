@@ -92,6 +92,7 @@ func TestNegotiation(t *testing.T) {
 	p384 := serve(t, &tls.Config{Certificates: []tls.Certificate{cert}, CurvePreferences: []tls.CurveID{tls.CurveP384}})
 	tls12 := serve(t, &tls.Config{Certificates: []tls.Certificate{cert}, MaxVersion: tls.VersionTLS12})
 	p256only := serve(t, &tls.Config{Certificates: []tls.Certificate{cert}, CurvePreferences: []tls.CurveID{tls.CurveP256}})
+	classical := serve(t, &tls.Config{Certificates: []tls.Certificate{cert}, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}})
 
 	cases := []struct {
 		name    string
@@ -105,8 +106,12 @@ func TestNegotiation(t *testing.T) {
 	}{
 		{"default server, browser offer", def, Browser, 0x0304, "X25519MLKEM768", false, 1, ""},
 		{"default server, classical offer", def, Classical, 0x0304, "X25519", false, 1, ""},
-		{"default server, CNSA offer", def, CNSA, 0x0304, "P-384", false, 1, ""},
+		// Since Go 1.26 servers enable SecP384r1MLKEM1024 by default, and the
+		// CNSA offer sends its key share alongside a plain P-384 share.
+		{"default server, CNSA offer", def, CNSA, 0x0304, "SecP384r1MLKEM1024", false, 1, ""},
+		{"classical server, browser offer", classical, Browser, 0x0304, "X25519", false, 1, ""},
 		{"P-384-only server, browser offer", p384, Browser, 0x0304, "P-384", true, 2, ""},
+		{"P-384-only server, CNSA offer", p384, CNSA, 0x0304, "P-384", false, 1, ""},
 		{"TLS 1.2 server, browser offer", tls12, Browser, 0x0303, "X25519", false, 1, ""},
 		{"TLS 1.2 server, CNSA offer", tls12, CNSA, 0x0303, "P-384", false, 1, ""},
 		{"P-256-only server, CNSA offer", p256only, CNSA, 0, "", false, 1, "tls-alert"},
@@ -123,6 +128,11 @@ func TestNegotiation(t *testing.T) {
 			}
 			if c.errKind == "" && len(r.Chain) != 1 {
 				t.Fatalf("chain length %d", len(r.Chain))
+			}
+			// The wire parser and crypto/tls must agree on the group and on
+			// whether a retry happened.
+			if c.errKind == "" && r.WireNote != "" {
+				t.Fatalf("cross-check: %s", r.WireNote)
 			}
 			t.Logf("hello %d B, out %d B, in %d B, handshake %.2f ms", r.HelloBytes, r.BytesOut, r.BytesIn, r.TLSMS)
 		})

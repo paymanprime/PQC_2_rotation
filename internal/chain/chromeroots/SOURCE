@@ -1,0 +1,10 @@
+# Where the embedded Chrome Root Store comes from. scripts/rootstore.sh
+# writes this file; a test checks the embedded files against these hashes,
+# and CI checks them against the Chromium tree at this commit.
+repository=https://github.com/chromium/chromium
+path=net/data/ssl/chrome_root_store
+commit=d45d416e28371373f6a9ef28924b729a098afa22
+fetched=2026-12-11
+version_major=45
+root_store.certs.sha256=88fdf305210c64f1946e650175017f6f6bfd2df94c275ecb4568dc37dca8dd81
+root_store.textproto.sha256=4a9d68df095a0a079bf9636fa9b1a3a736b74bd57f98139d2a56aa484e231934

@@ -4,6 +4,8 @@ package check
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"sort"
 	"sync"
@@ -32,25 +34,29 @@ type Checker struct {
 	Deadline         time.Time // 2027-03-15T00:00:00Z
 }
 
+// Report is the result of one check. Field order is the JSON order: the
+// verdict comes first, so that a reader of only the first few kilobytes (the
+// uptime health check reads 5,120 bytes) sees it.
 type Report struct {
 	Host       string           `json:"host"`
+	Verdict    string           `json:"verdict"`
+	PQ         string           `json:"post_quantum"` // yes, no, mixed or unknown, from the browser offer
+	Problem    string           `json:"problem,omitempty"`
+	Consistent bool             `json:"consistent"` // every address served the same chain and group
 	CheckedAt  time.Time        `json:"checked_at"`
 	DurationMS float64          `json:"duration_ms"`
+	Deadline   time.Time        `json:"deadline"` // the enforcement date the verdict was decided against
 	RootStore  string           `json:"root_store"`
 	Addresses  []netip.Addr     `json:"addresses"`
 	Refused    []netip.Addr     `json:"refused_addresses,omitempty"`
 	NotProbed  []netip.Addr     `json:"not_probed,omitempty"` // IPv6 while egress is IPv4-only
-	Results    []probe.Result   `json:"handshakes"`
 	Chains     []chain.Analysis `json:"chains"`
-	Verdict    string           `json:"verdict"`
-	PQ         string           `json:"post_quantum"` // yes, no, mixed or unknown, from the browser offer
-	Consistent bool             `json:"consistent"`   // every address served the same chain and group
-	Problem    string           `json:"problem,omitempty"`
+	Results    []probe.Result   `json:"handshakes"`
 }
 
 func (c *Checker) Check(ctx context.Context, host string) (rep Report) {
 	start := c.Now()
-	rep = Report{Host: host, CheckedAt: start.UTC(), PQ: "unknown",
+	rep = Report{Host: host, CheckedAt: start.UTC(), PQ: "unknown", Deadline: c.Deadline.UTC(),
 		RootStore: c.Store.Name + " version " + itoa(c.Store.Version)}
 	defer func() { rep.DurationMS = float64(c.Now().Sub(start).Microseconds()) / 1000 }()
 
@@ -71,7 +77,7 @@ func (c *Checker) Check(ctx context.Context, host string) (rep Report) {
 	rep.Addresses, rep.Refused = addrs, refused
 	switch {
 	case err != nil:
-		rep.Problem = "the name did not resolve: " + err.Error()
+		rep.Problem = "the name did not resolve: " + dnsProblem(err)
 		return rep
 	case len(addrs) == 0 && len(rep.NotProbed) > 0:
 		rep.Problem = "the name has only IPv6 addresses, which this version does not probe"
@@ -157,6 +163,21 @@ func (c *Checker) Check(ctx context.Context, host string) (rep Report) {
 	}
 	rep.Consistent = len(seen) == 1 && len(browserGroups) <= 1
 	return rep
+}
+
+// dnsProblem describes a lookup failure without the resolver's own address,
+// which net.DNSError includes and which belongs to our VPC.
+func dnsProblem(err error) string {
+	var de *net.DNSError
+	switch {
+	case errors.As(err, &de) && de.IsNotFound:
+		return "no such host"
+	case errors.As(err, &de) && de.IsTimeout, errors.Is(err, context.DeadlineExceeded):
+		return "the lookup timed out"
+	case errors.As(err, &de) && de.IsTemporary:
+		return "the lookup failed temporarily; try again"
+	}
+	return "the lookup failed"
 }
 
 func itoa(n int) string {

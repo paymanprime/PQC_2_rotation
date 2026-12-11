@@ -1,0 +1,77 @@
+{{define "title"}}{{.Report.Host}}: {{with verdict .Report.Verdict}}{{.Title}}{{else}}no result{{end}} | {{.Site.Name}}{{end}}
+{{define "content"}}
+{{$r := .Report}}
+{{template "form" .}}
+<h1 class="host">{{$r.Host}}</h1>
+{{with verdict $r.Verdict}}
+<section class="verdict v-{{.Class}}" aria-labelledby="verdict">
+<p class="label" id="verdict">{{.Title}}</p>
+<p>{{.Meaning}}</p>
+<p><strong>What to do:</strong> {{.Action}}</p>
+</section>
+{{else}}
+<section class="verdict v-none" aria-labelledby="verdict">
+<p class="label" id="verdict">No result</p>
+<p>{{if $r.Problem}}{{sentence $r.Problem}}{{else}}The check did not complete.{{end}}</p>
+</section>
+{{end}}
+
+{{if $r.Chains}}
+<section>
+<h2>Certificate chain{{if gt (len $r.Chains) 1}}s ({{len $r.Chains}} different chains were served){{end}}</h2>
+{{range $i, $c := $r.Chains}}
+<article class="chain">
+{{if gt (len $r.Chains) 1}}<h3>Chain {{add $i 1}}: {{with verdict $c.VerdictName}}{{.Title}}{{end}}</h3>{{end}}
+<p>{{sentence $c.Reason}}</p>
+{{if $c.Replaced}}<p class="note">The site's current certificate expires on {{date $c.LeafNotAfter}}, before the deadline, so this chain was judged as it stands today. Whatever replaces it must not chain through a P-256 CA key.</p>{{end}}
+<p class="small">Site certificate: {{$c.LeafSubject}}, {{$c.LeafKey}} key, expires {{date $c.LeafNotAfter}}. Judged as of {{datetime $c.EvaluatedAt}}.</p>
+{{range $j, $p := $c.ServedPaths}}
+<table>
+<caption>Path {{add $j 1}} through the certificates the server sends{{if anyP256 $p}}: includes a P-256 CA key{{else}}: no P-256 CA key{{end}}</caption>
+<thead><tr><th scope="col">CA certificate</th><th scope="col">Key</th><th scope="col">Expires</th></tr></thead>
+<tbody>{{range $p}}<tr{{if .P256}} class="affected"{{end}}><td>{{.Subject}}{{if .Anchor}} <span class="tag">root</span>{{end}}</td><td>{{.Key}}{{if .P256}} <strong>(affected)</strong>{{end}}</td><td>{{date .NotAfter}}</td></tr>{{end}}</tbody>
+</table>
+{{else}}
+<p class="small">No path to a Chrome root could be built from the certificates the server sends.</p>
+{{end}}
+{{with $c.CompliantPath}}
+<table>
+<caption>A compliant path, through a certificate {{if eq $c.VerdictName "at-risk"}}the server does not send{{else}}the server sends{{end}}</caption>
+<thead><tr><th scope="col">CA certificate</th><th scope="col">Key</th><th scope="col">Expires</th></tr></thead>
+<tbody>{{range .}}<tr><td>{{.Subject}}{{if .Anchor}} <span class="tag">root</span>{{end}}</td><td>{{.Key}}</td><td>{{date .NotAfter}}</td></tr>{{end}}</tbody>
+</table>
+{{end}}
+</article>
+{{end}}
+</section>
+{{end}}
+
+{{if $r.Results}}
+<section>
+<h2>Post-quantum key exchange</h2>
+<p>{{if eq $r.PQ "yes"}}With a Chrome-like offer, this server negotiates hybrid post-quantum key exchange (X25519MLKEM768).{{else if eq $r.PQ "no"}}With a Chrome-like offer, this server negotiates classical key exchange only.{{else if eq $r.PQ "mixed"}}Different addresses for this name answered a Chrome-like offer differently: some with post-quantum key exchange, some without.{{else}}No handshake with a Chrome-like offer completed, so post-quantum support is unknown.{{end}}</p>
+<table>
+<caption>Handshakes made for this check</caption>
+<thead><tr><th scope="col">Address</th><th scope="col">Offer</th><th scope="col">Result</th><th scope="col">Version</th><th scope="col">Time</th></tr></thead>
+<tbody>{{range $r.Results}}<tr><td>{{.Addr.Addr}}</td><td>{{.Offer}}</td><td>{{handshake .}}</td><td>{{tlsver .Version}}</td><td>{{printf "%.0f" .TLSMS}} ms</td></tr>{{end}}</tbody>
+</table>
+<p class="small">Offers: <em>browser</em> is what current Chrome sends (X25519MLKEM768, X25519, P-256, P-384); <em>classical</em> leaves out ML-KEM; <em>cnsa</em> asks for P-384 and its ML-KEM-1024 hybrid. A failed CNSA handshake is common and is not a problem for Chrome.</p>
+{{if not $r.Consistent}}<p class="note">The addresses for this name did not all serve the same chain and key exchange; the verdict is the worst of them.</p>{{end}}
+</section>
+{{end}}
+
+{{if or $r.Refused $r.NotProbed}}
+<section>
+<h2>Addresses not probed</h2>
+{{with $r.Refused}}<p>Refused because they are not public addresses: {{range $i, $a := .}}{{if $i}}, {{end}}{{$a}}{{end}}.</p>{{end}}
+{{with $r.NotProbed}}<p>IPv6 addresses, not probed in this version: {{range $i, $a := .}}{{if $i}}, {{end}}{{$a}}{{end}}.</p>{{end}}
+</section>
+{{end}}
+
+<section>
+<h2>What this check cannot know</h2>
+<ul class="limits">{{range limitations}}<li>{{.}}</li>{{end}}</ul>
+</section>
+
+<p class="small meta">Checked {{datetime $r.CheckedAt}}{{if .Cached}} (a recent result, kept for {{minutes .Site.CacheTTL}} minutes){{end}} against the {{$r.RootStore}}, for the deadline {{datetime $r.Deadline}}. <a href="/api/v0/check?host={{$r.Host}}">This result as JSON</a>.</p>
+{{end}}

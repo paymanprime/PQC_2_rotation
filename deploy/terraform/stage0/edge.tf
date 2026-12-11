@@ -29,7 +29,10 @@ resource "aws_route53_record" "caa" {
   name    = var.domain
   type    = "CAA"
   ttl     = 3600
-  records = ["0 issue \"amazon.com\"", "0 issuewild \";\"", "0 iodef \"mailto:security@example.com\""]
+  records = concat(
+    ["0 issue \"amazon.com\"", "0 issuewild \";\""],
+    var.abuse_email != "" ? ["0 iodef \"mailto:${var.abuse_email}\""] : [],
+  )
 }
 
 resource "aws_security_group" "alb" {
@@ -63,7 +66,7 @@ resource "aws_lb" "site" {
   subnets                    = aws_subnet.public[*].id
   security_groups            = [aws_security_group.alb.id]
   drop_invalid_header_fields = true
-  enable_deletion_protection = true
+  enable_deletion_protection = var.deletion_protection
   access_logs {
     bucket  = aws_s3_bucket.lb_logs.id
     prefix  = "access"
@@ -85,8 +88,10 @@ resource "aws_lb_target_group" "app" {
   health_check {
     path                = "/healthz"
     interval            = 10
+    timeout             = 5
     healthy_threshold   = 2
     unhealthy_threshold = 3
+    matcher             = "200"
   }
   deregistration_delay = 15
 }
@@ -143,7 +148,7 @@ resource "aws_wafv2_web_acl" "site" {
     }
     statement {
       rate_based_statement {
-        limit                 = 100 # requests to /check and /api per address per 5 minutes
+        limit                 = var.waf_checks_per_5min # requests to /check and /api per address per 5 minutes
         evaluation_window_sec = 300
         aggregate_key_type    = "IP"
         scope_down_statement {

@@ -25,8 +25,10 @@ var (
 
 // NormalizeHost turns what a visitor typed ("https://Example.com/path",
 // "example.com:443", "example.com.") into a lower-case ASCII hostname, or
-// explains why it cannot be checked. Production converts non-ASCII names
-// with golang.org/x/net/idna (the Lookup profile) before this function.
+// explains why it cannot be checked. Internationalised names are refused
+// with a request to enter their ASCII (xn--) form: converting them correctly
+// needs the IDNA mapping tables, which the standard library does not export,
+// and the service takes no third-party modules.
 func NormalizeHost(in string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(in))
 	if s == "" {

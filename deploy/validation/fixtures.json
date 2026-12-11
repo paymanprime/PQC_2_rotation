@@ -1,0 +1,12 @@
+[
+  {"host": "p256.fixtures.{domain}", "verdict": "fail", "post_quantum": "yes",
+   "note": "ACM EC_prime256v1 certificate: Amazon ECDSA 256 intermediate under Amazon Root CA 3 (P-256)"},
+  {"host": "p384.fixtures.{domain}", "verdict": "pass", "post_quantum": "yes",
+   "note": "ACM EC_secp384r1 certificate: Amazon ECDSA 384 intermediate under Amazon Root CA 4 (P-384)"},
+  {"host": "rsa.fixtures.{domain}", "verdict": "pass", "post_quantum": "yes",
+   "note": "ACM RSA_2048 certificate: Amazon RSA intermediate under Amazon Root CA 1"},
+  {"host": "classical.fixtures.{domain}", "verdict": "pass", "post_quantum": "no",
+   "note": "Load balancer with a TLS policy that predates hybrid key exchange"},
+  {"host": "incomplete.fixtures.{domain}", "verdict": "incomplete",
+   "note": "Instance with a Let's Encrypt certificate, serving the leaf without its intermediate"}
+]

@@ -1,0 +1,15 @@
+{{define "content"}}
+<h1>Will Chrome still trust this site on {{date .Site.Deadline}}?</h1>
+<p class="lede">From {{datetime .Site.Deadline}}, Chrome and Edge reject any certificate chain that includes a CA certificate with an ECDSA P-256 key. Enter a hostname to see whether its chain survives, and whether the server negotiates post-quantum key exchange.</p>
+{{template "form" .}}
+{{with .Message}}<p class="notice" role="alert">{{sentence .}}</p>{{end}}
+<section>
+<h2>What the check does</h2>
+<ul>
+<li>Resolves the name and makes up to six TLS handshakes to port 443, from one published address: three key-exchange offers to each of up to two IPv4 addresses. It sends no application data.</li>
+<li>Rebuilds every path from the certificates the server sends to the Chrome Root Store, both today and on the deadline, and asks whether any CA certificate on them has a P-256 key. The site's own (leaf) key does not count.</li>
+<li>Reports the worst result across the addresses, with what to do about it.</li>
+</ul>
+<p>Results are kept for {{minutes .Site.CacheTTL}} minutes, so a repeated check shows the same answer. Nothing else is stored.</p>
+</section>
+{{end}}

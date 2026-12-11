@@ -179,14 +179,34 @@ func Probe(ctx context.Context, d Dialer, host string, addr netip.AddrPort, o Of
 		if r.Version == 0 {
 			r.Version = st.Version
 		}
-		if !f.Complete && r.WireNote == "" {
-			r.WireNote = "group not seen on the wire"
-		}
+		crossCheck(&r, st, f.Complete)
 		_ = tc.Close()
 	}
 	r.BytesOut, r.BytesIn = mc.out, mc.in
 	_ = raw.Close()
 	return r
+}
+
+// crossCheck compares what the wire parser saw with what crypto/tls reports
+// (ConnectionState.CurveID from Go 1.25, HelloRetryRequest from Go 1.26).
+// The two are independent readings of the same handshake; a disagreement is
+// recorded on the result rather than hidden.
+func crossCheck(r *Result, st tls.ConnectionState, onWire bool) {
+	lib := uint16(st.CurveID)
+	switch {
+	case lib != 0 && r.Group == 0:
+		r.Group, r.GroupName, r.PQ = lib, GroupName(lib), PostQuantum(lib)
+		if r.WireNote == "" {
+			r.WireNote = "group not seen on the wire; taken from crypto/tls"
+		}
+	case lib != 0 && lib != r.Group:
+		r.WireNote = fmt.Sprintf("wire parser saw %s but crypto/tls reports %s", GroupName(r.Group), GroupName(lib))
+	case !onWire && r.WireNote == "":
+		r.WireNote = "group not seen on the wire"
+	}
+	if st.HelloRetryRequest != r.HRR && r.WireNote == "" {
+		r.WireNote = fmt.Sprintf("wire parser saw retry=%v but crypto/tls reports %v", r.HRR, st.HelloRetryRequest)
+	}
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

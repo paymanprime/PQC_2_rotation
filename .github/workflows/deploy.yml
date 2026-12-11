@@ -1,62 +1,112 @@
+# Build once, deploy the same image by digest to staging and then, after a
+# person approves, to production (Stage 0 plan, Section 13).
+#
+# Nothing runs until the AWS accounts exist and the repository variable
+# DEPLOY_ENABLED is "true"; docs/bootstrap-aws.md lists every variable this
+# workflow reads and the environments it needs (images, staging, production).
 name: deploy
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      validation_profile:
+        description: "Apply staging with the validation profile (raised limits, no cache) for the breadth and load runs"
+        type: boolean
+        default: false
+      production:
+        description: "Continue to production after staging"
+        type: boolean
+        default: true
 permissions:
-  id-token: write # OIDC: short-lived AWS credentials, no stored keys
   contents: read
-concurrency: deploy
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+
 jobs:
   image:
+    if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-24.04
+    environment: images
+    permissions:
+      contents: read
+      id-token: write # OIDC: short-lived AWS credentials, and keyless signing
     outputs:
-      image: ${{ steps.push.outputs.image }}
+      image: ${{ steps.ref.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          role-to-assume: arn:aws:iam::111122223333:role/ci-images
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGES_ROLE_ARN }}
           aws-region: us-east-1
-      - uses: aws-actions/amazon-ecr-login@v2
-        id: ecr
-      - id: push
-        run: |
-          ref="${{ steps.ecr.outputs.registry }}/selfcheck:${GITHUB_SHA}"
-          docker build -t "$ref" .
-          docker push "$ref"
-          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$ref")
-          echo "image=$digest" >> "$GITHUB_OUTPUT"
-      - uses: sigstore/cosign-installer@v3
-      - run: cosign sign --yes "${{ steps.push.outputs.image }}" # keyless, identity = this workflow
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          provenance: false
+          build-args: REVISION=${{ github.sha }}
+          tags: ${{ steps.ecr.outputs.registry }}/selfcheck:${{ github.sha }}
+      - id: ref
+        run: echo "image=${{ steps.ecr.outputs.registry }}/selfcheck@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the image (keyless; the identity is this workflow on main)
+        run: cosign sign --yes "${{ steps.ref.outputs.image }}"
+
   staging:
     needs: image
     runs-on: ubuntu-24.04
     environment: staging
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          role-to-assume: arn:aws:iam::444455556666:role/deploy-staging
-          aws-region: us-east-1
-      - uses: hashicorp/setup-terraform@v3
-      - run: |
-          cd deploy/terraform/stage0
-          terraform init -backend-config=env/staging.hcl
-          terraform apply -auto-approve -var-file=env/staging.tfvars -var "image=${{ needs.image.outputs.image }}"
-      - run: ./scripts/smoke.sh https://staging.check.example.com
+          persist-credentials: false
+      - uses: ./.github/actions/deploy
+        with:
+          role: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          registry-account: ${{ vars.ECR_ACCOUNT_ID }}
+          image: ${{ needs.image.outputs.image }}
+          state-bucket: ${{ vars.TF_STATE_BUCKET }}
+          var-files: ${{ inputs.validation_profile && 'env/staging.tfvars env/validation.tfvars' || 'env/staging.tfvars' }}
+          domain: ${{ vars.DOMAIN }}
+          zone-id: ${{ vars.ZONE_ID }}
+          alert-email: ${{ vars.ALERT_EMAIL }}
+          abuse-email: ${{ vars.ABUSE_EMAIL }}
+          fixtures-acme-email: ${{ vars.FIXTURES_ACME_EMAIL }}
+
   production:
     needs: [image, staging]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.production)
     runs-on: ubuntu-24.04
     environment: production # a person approves; the environment allows only main
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          role-to-assume: arn:aws:iam::777788889999:role/deploy-production
-          aws-region: us-east-1
-      - uses: hashicorp/setup-terraform@v3
-      - run: |
-          cd deploy/terraform/stage0
-          terraform init -backend-config=env/prod.hcl
-          terraform apply -auto-approve -var-file=env/prod.tfvars -var "image=${{ needs.image.outputs.image }}"
-      - run: ./scripts/smoke.sh https://check.example.com
+          persist-credentials: false
+      - uses: ./.github/actions/deploy
+        with:
+          role: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          registry-account: ${{ vars.ECR_ACCOUNT_ID }}
+          image: ${{ needs.image.outputs.image }}
+          state-bucket: ${{ vars.TF_STATE_BUCKET }}
+          var-files: env/prod.tfvars
+          domain: ${{ vars.DOMAIN }}
+          zone-id: ${{ vars.ZONE_ID }}
+          alert-email: ${{ vars.ALERT_EMAIL }}
+          abuse-email: ${{ vars.ABUSE_EMAIL }}

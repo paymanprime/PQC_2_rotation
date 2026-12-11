@@ -1,12 +1,19 @@
-# Run once from the management account by a person with the break-glass role.
+# The AWS organisation: workload accounts, guardrails, the organisation-wide
+# audit trail and the staff permission sets. Run from the management account
+# by a person with the break-glass role; nothing here runs from CI.
+#
+#   terraform init -backend-config="bucket=<management state bucket>" -backend-config="key=org/terraform.tfstate"
+#   terraform apply -var 'account_emails={production="...",staging="...",lab="..."}'
+#
+# IAM Identity Center must be enabled once in the console first (it cannot be
+# enabled through the API); the permission sets below then attach to it.
+
 terraform {
   required_version = ">= 1.11"
   required_providers {
     aws = { source = "hashicorp/aws", version = "~> 6.0" }
   }
   backend "s3" {
-    bucket       = "autopilot-tfstate-mgmt"
-    key          = "org/terraform.tfstate"
     region       = "us-east-1"
     encrypt      = true
     use_lockfile = true # S3-native locking (Terraform 1.10+, GA in 1.11); no DynamoDB table
@@ -15,9 +22,33 @@ terraform {
 
 provider "aws" { region = "us-east-1" }
 
+variable "account_emails" {
+  description = "Root e-mail address for each workload account (each must be unique)"
+  type        = map(string)
+  validation {
+    condition     = alltrue([for k in ["production", "staging", "lab"] : contains(keys(var.account_emails), k)])
+    error_message = "account_emails needs production, staging and lab."
+  }
+}
+
+variable "trail_bucket" {
+  description = "Globally unique name for the organisation trail's S3 bucket"
+  type        = string
+}
+
+variable "sso_assignments" {
+  description = "Identity Center group IDs per permission set: readonly, engineer, breakglass"
+  type        = map(list(string))
+  default     = { readonly = [], engineer = [], breakglass = [] }
+}
+
 resource "aws_organizations_organization" "this" {
   feature_set          = "ALL"
   enabled_policy_types = ["SERVICE_CONTROL_POLICY"]
+  aws_service_access_principals = [
+    "cloudtrail.amazonaws.com", # organisation trail
+    "sso.amazonaws.com",        # IAM Identity Center
+  ]
 }
 
 resource "aws_organizations_organizational_unit" "workloads" {
@@ -25,16 +56,8 @@ resource "aws_organizations_organizational_unit" "workloads" {
   parent_id = aws_organizations_organization.this.roots[0].id
 }
 
-locals {
-  accounts = {
-    production = "aws+production@example.com"
-    staging    = "aws+staging@example.com"
-    lab        = "aws+lab@example.com" # empty until Stage 1
-  }
-}
-
 resource "aws_organizations_account" "workload" {
-  for_each          = local.accounts
+  for_each          = var.account_emails # production, staging, lab (empty until Stage 1)
   name              = each.key
   email             = each.value
   parent_id         = aws_organizations_organizational_unit.workloads.id
@@ -52,3 +75,127 @@ resource "aws_organizations_policy_attachment" "workloads" {
   policy_id = aws_organizations_policy.guardrails.id
   target_id = aws_organizations_organizational_unit.workloads.id
 }
+
+# --- Organisation trail -----------------------------------------------------------
+# Every account's management events go to one bucket in the management
+# account. The guardrails forbid workload accounts to stop or change it.
+
+data "aws_caller_identity" "me" {}
+
+resource "aws_s3_bucket" "trail" {
+  bucket = var.trail_bucket
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_public_access_block" "trail" {
+  bucket                  = aws_s3_bucket.trail.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_versioning" "trail" {
+  bucket = aws_s3_bucket.trail.id
+  versioning_configuration { status = "Enabled" }
+}
+
+resource "aws_s3_bucket_policy" "trail" {
+  bucket = aws_s3_bucket.trail.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "CloudTrailAclCheck"
+        Effect    = "Allow"
+        Principal = { Service = "cloudtrail.amazonaws.com" }
+        Action    = "s3:GetBucketAcl"
+        Resource  = aws_s3_bucket.trail.arn
+      },
+      {
+        Sid       = "CloudTrailWrite"
+        Effect    = "Allow"
+        Principal = { Service = "cloudtrail.amazonaws.com" }
+        Action    = "s3:PutObject"
+        Resource = [
+          "${aws_s3_bucket.trail.arn}/AWSLogs/${data.aws_caller_identity.me.account_id}/*",
+          "${aws_s3_bucket.trail.arn}/AWSLogs/${aws_organizations_organization.this.id}/*",
+        ]
+        Condition = { StringEquals = { "s3:x-amz-acl" = "bucket-owner-full-control" } }
+      },
+      {
+        Sid       = "TLSOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource  = [aws_s3_bucket.trail.arn, "${aws_s3_bucket.trail.arn}/*"]
+        Condition = { Bool = { "aws:SecureTransport" = "false" } }
+      },
+    ]
+  })
+  depends_on = [aws_s3_bucket_public_access_block.trail]
+}
+
+resource "aws_cloudtrail" "org" {
+  name                          = "organization"
+  s3_bucket_name                = aws_s3_bucket.trail.id
+  is_organization_trail         = true
+  is_multi_region_trail         = true
+  include_global_service_events = true
+  enable_log_file_validation    = true
+  depends_on                    = [aws_s3_bucket_policy.trail]
+}
+
+# --- Staff permission sets ------------------------------------------------------------
+# People sign in through IAM Identity Center with hardware security keys
+# (configured in Identity Center's MFA settings). Engineers can change
+# staging and only read production; break-glass use is rare and reviewed.
+
+data "aws_ssoadmin_instances" "this" {}
+
+locals {
+  sso_instance = tolist(data.aws_ssoadmin_instances.this.arns)[0]
+  permission_sets = {
+    readonly   = { policy = "arn:aws:iam::aws:policy/ReadOnlyAccess", hours = 8 }
+    engineer   = { policy = "arn:aws:iam::aws:policy/PowerUserAccess", hours = 8 }
+    breakglass = { policy = "arn:aws:iam::aws:policy/AdministratorAccess", hours = 1 }
+  }
+  # Which permission sets each group gets in which account.
+  grants = merge([
+    for set, accounts in {
+      readonly   = ["production", "staging", "lab"]
+      engineer   = ["staging", "lab"]
+      breakglass = ["production", "staging", "lab"]
+      } : merge([
+        for acct in accounts : {
+          for g in lookup(var.sso_assignments, set, []) : "${set}/${acct}/${g}" => { set = set, account = acct, group = g }
+        }
+    ]...)
+  ]...)
+}
+
+resource "aws_ssoadmin_permission_set" "this" {
+  for_each         = local.permission_sets
+  name             = each.key
+  instance_arn     = local.sso_instance
+  session_duration = "PT${each.value.hours}H"
+}
+
+resource "aws_ssoadmin_managed_policy_attachment" "this" {
+  for_each           = local.permission_sets
+  instance_arn       = local.sso_instance
+  permission_set_arn = aws_ssoadmin_permission_set.this[each.key].arn
+  managed_policy_arn = each.value.policy
+}
+
+resource "aws_ssoadmin_account_assignment" "this" {
+  for_each           = local.grants
+  instance_arn       = local.sso_instance
+  permission_set_arn = aws_ssoadmin_permission_set.this[each.value.set].arn
+  principal_type     = "GROUP"
+  principal_id       = each.value.group
+  target_type        = "AWS_ACCOUNT"
+  target_id          = aws_organizations_account.workload[each.value.account].id
+}
+
+output "account_ids" { value = { for k, a in aws_organizations_account.workload : k => a.id } }

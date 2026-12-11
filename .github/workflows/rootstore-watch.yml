@@ -1,0 +1,70 @@
+# Daily: has the Chrome Root Store changed upstream? If so, open a pull
+# request with the new files. The golden test is expected to fail on such a
+# pull request: a person reads the diff, updates the test and merges
+# (runbook: root store changed upstream).
+#
+# Pull requests opened with the workflow's own token do not start other
+# workflows, so this job runs the chain tests itself and puts the result in
+# the pull request. The repository setting "Allow GitHub Actions to create
+# and approve pull requests" must be on.
+name: rootstore-watch
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: rootstore-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+      - id: update
+        run: |
+          scripts/rootstore.sh update | tee update.txt
+          if git diff --quiet -- internal/chain/chromeroots; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.update.outputs.changed == 'true'
+        id: test
+        run: |
+          {
+            echo "## The Chrome Root Store changed upstream"
+            echo
+            echo '```'
+            cat update.txt
+            echo '```'
+            echo
+            echo "### Chain tests with the new files"
+            echo
+            echo '```'
+            go test -count=1 -v -run 'TestChromeRootStore|TestRootStoreSource' ./internal/chain/ 2>&1 | tail -40 || true
+            echo '```'
+            echo
+            echo "A failing golden test is expected when anchors are added or removed."
+            echo "Read the diff, update the golden numbers in internal/chain/store_test.go,"
+            echo "and note any P-256 anchor added or removed on the page before merging."
+          } > body.md
+          rm update.txt
+      - if: steps.update.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          branch: rootstore/update
+          delete-branch: true
+          commit-message: "Update the Chrome Root Store from Chromium"
+          title: "Chrome Root Store changed upstream"
+          body-path: body.md
+          add-paths: internal/chain/chromeroots/*
+          labels: root-store

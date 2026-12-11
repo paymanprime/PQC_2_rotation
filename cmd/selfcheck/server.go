@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"html/template"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,34 +22,58 @@ type Checker interface {
 	Check(ctx context.Context, host string) check.Report
 }
 
+// Server answers the public pages and the JSON API. It holds no state that
+// matters: the cache and the limits live in memory and a restart loses
+// nothing a visitor cannot get back by asking again.
 type Server struct {
 	Checker   Checker
 	PerClient *limit.Limiter // checks per client address
 	PerHost   *limit.Limiter // fresh checks per target hostname
 	Inflight  chan struct{}  // concurrent checks per task
 	CheckTime time.Duration  // overall budget for one check
-	CacheTTL  time.Duration
-	TrustXFF  bool     // true only behind the load balancer
-	OptOut    []string // domains whose owners asked not to be checked (with subdomains)
+	CacheTTL  time.Duration  // 0 disables the cache and the sharing of concurrent checks (load tests)
+	TrustXFF  bool           // true only behind the load balancer
+	OptOut    []string       // domains whose owners asked not to be checked (with subdomains)
 	Log       *slog.Logger
-	Page      *template.Template
+	Web       *Web
+	Now       func() time.Time
 
-	mu    sync.Mutex
-	cache map[string]check.Report
+	mu       sync.Mutex
+	cache    map[string]check.Report
+	inflight map[string]*call // one probe per name at a time; later callers wait for it
 }
 
+type call struct {
+	done chan struct{}
+	rep  check.Report
+	ok   bool // false when the check never got a slot
+}
+
+// cacheMax bounds the result cache. Entries older than CacheTTL are swept
+// when the map reaches this size; if every entry is fresh, the map is reset.
+const cacheMax = 10000
+
 func (s *Server) Routes() http.Handler {
+	if s.Now == nil {
+		s.Now = time.Now
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.home)
 	mux.HandleFunc("GET /check", s.check)
 	mux.HandleFunc("GET /api/v0/check", s.check)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
-	mux.HandleFunc("GET /about-probes", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /about-probes", s.static("probes"))
+	mux.HandleFunc("GET /privacy", s.static("privacy"))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Write([]byte(aboutProbes))
+		w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /robots.txt", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write([]byte("User-agent: *\nDisallow: /check\nDisallow: /api/\n"))
+	})
+	mux.Handle("GET /static/", s.Web.Static())
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		s.renderError(w, r, http.StatusNotFound, "there is nothing at this address")
 	})
 	return headers(mux)
 }
@@ -64,6 +86,7 @@ func headers(h http.Handler) http.Handler {
 		hd.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 		hd.Set("X-Content-Type-Options", "nosniff")
 		hd.Set("Referrer-Policy", "no-referrer") // checked hostnames must not leak to other sites
+		hd.Set("Cross-Origin-Opener-Policy", "same-origin")
 		hd.Set("Cache-Control", "no-store")
 		h.ServeHTTP(w, r)
 	})
@@ -77,88 +100,247 @@ func (s *Server) clientAddr(r *http.Request) string {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
 			if a, err := netip.ParseAddr(strings.TrimSpace(parts[len(parts)-1])); err == nil {
-				return a.String()
+				return a.Unmap().String()
 			}
 		}
 	}
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
 	return host
 }
 
 func (s *Server) home(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, http.StatusOK, nil, "")
+	s.Web.Render(w, s.Log, http.StatusOK, "home", PageData{})
+}
+
+func (s *Server) static(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.Web.Render(w, s.Log, http.StatusOK, name, PageData{})
+	}
+}
+
+func (s *Server) optedOut(host string) bool {
+	for _, d := range s.OptOut {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) check(w http.ResponseWriter, r *http.Request) {
-	host, err := guard.NormalizeHost(r.URL.Query().Get("host"))
+	raw := r.URL.Query().Get("host")
+	host, err := guard.NormalizeHost(raw)
 	if err != nil {
-		s.render(w, r, http.StatusBadRequest, nil, err.Error())
+		s.renderError(w, r, http.StatusBadRequest, err.Error())
 		return
 	}
-	for _, d := range s.OptOut {
-		if host == d || strings.HasSuffix(host, "."+d) {
-			s.render(w, r, http.StatusForbidden, nil, "the owner of this name has asked not to be checked")
-			return
-		}
+	if s.optedOut(host) {
+		s.Log.Info("refused", "reason", "opt-out", "host", host)
+		s.renderError(w, r, http.StatusForbidden, "the owner of this name has asked not to be checked")
+		return
 	}
 	if ok, wait := s.PerClient.Allow(s.clientAddr(r)); !ok {
-		s.tooMany(w, r, wait, "too many checks from your address")
+		s.Log.Info("limited", "reason", "client")
+		s.tooMany(w, r, wait, "too many checks from your address; please wait a minute")
 		return
 	}
-	s.mu.Lock()
-	cached, hit := s.cache[host]
-	s.mu.Unlock()
-	if hit && time.Since(cached.CheckedAt) < s.CacheTTL {
-		s.render(w, r, http.StatusOK, &cached, "")
+	if rep, ok := s.cached(host); ok {
+		s.renderReport(w, r, &rep, true)
+		return
+	}
+	// A check of this name already running answers this request too, without
+	// spending the name's budget.
+	if rep, found, ok := s.join(r.Context(), host); found {
+		if !ok {
+			s.tooMany(w, r, 5*time.Second, "the service is busy; please try again in a few seconds")
+			return
+		}
+		s.renderReport(w, r, &rep, true)
 		return
 	}
 	if ok, wait := s.PerHost.Allow(host); !ok {
-		if hit {
-			s.render(w, r, http.StatusOK, &cached, "")
+		if rep, ok := s.cachedAny(host); ok {
+			s.renderReport(w, r, &rep, true)
 			return
 		}
-		s.tooMany(w, r, wait, "that name was checked very recently")
+		s.Log.Info("limited", "reason", "host", "host", host)
+		s.tooMany(w, r, wait, "that name was checked very recently; try again shortly")
 		return
 	}
+	rep, shared, ok := s.run(r.Context(), host)
+	if !ok {
+		s.Log.Info("limited", "reason", "busy")
+		s.tooMany(w, r, 5*time.Second, "the service is busy; please try again in a few seconds")
+		return
+	}
+	s.renderReport(w, r, &rep, shared)
+}
+
+// join waits for a check of host that is already running. found is false
+// when none is.
+func (s *Server) join(ctx context.Context, host string) (rep check.Report, found, ok bool) {
+	if s.CacheTTL <= 0 {
+		return check.Report{}, false, false // load tests: every request is its own check
+	}
+	s.mu.Lock()
+	c, running := s.inflight[host]
+	s.mu.Unlock()
+	if !running {
+		return check.Report{}, false, false
+	}
+	select {
+	case <-c.done:
+		return c.rep, true, c.ok
+	case <-ctx.Done():
+		return check.Report{}, true, false
+	}
+}
+
+// run checks host, or waits for a check of the same name that started in
+// the meantime. It reports false when no check slot came free within 2
+// seconds.
+func (s *Server) run(ctx context.Context, host string) (rep check.Report, shared, ok bool) {
+	s.mu.Lock()
+	if c, running := s.inflight[host]; running && s.CacheTTL > 0 {
+		s.mu.Unlock()
+		select {
+		case <-c.done:
+			return c.rep, true, c.ok
+		case <-ctx.Done():
+			return check.Report{}, false, false
+		}
+	}
+	c := &call{done: make(chan struct{})}
+	if s.CacheTTL > 0 {
+		if s.inflight == nil {
+			s.inflight = map[string]*call{}
+		}
+		s.inflight[host] = c
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.inflight[host] == c {
+			delete(s.inflight, host)
+		}
+		s.mu.Unlock()
+		close(c.done)
+	}()
+
 	select {
 	case s.Inflight <- struct{}{}:
 		defer func() { <-s.Inflight }()
 	case <-time.After(2 * time.Second):
-		s.tooMany(w, r, 5*time.Second, "the service is busy")
+		return check.Report{}, false, false
+	case <-ctx.Done():
+		return check.Report{}, false, false
+	}
+	// The check runs to its own deadline even if this visitor leaves, so
+	// that anyone waiting on the same name gets the result.
+	cctx, cancel := context.WithTimeout(context.Background(), s.CheckTime)
+	defer cancel()
+	c.rep, c.ok = s.Checker.Check(cctx, host), true
+	s.store(host, c.rep)
+	s.logCheck(c.rep)
+	return c.rep, false, true
+}
+
+func (s *Server) cached(host string) (check.Report, bool) {
+	if s.CacheTTL <= 0 {
+		return check.Report{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rep, ok := s.cache[host]
+	if !ok || s.Now().Sub(rep.CheckedAt) >= s.CacheTTL {
+		return check.Report{}, false
+	}
+	return rep, true
+}
+
+// cachedAny returns a cached result of any age; it is used only when the
+// name's own limit refuses a fresh check.
+func (s *Server) cachedAny(host string) (check.Report, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rep, ok := s.cache[host]
+	return rep, ok
+}
+
+func (s *Server) store(host string, rep check.Report) {
+	if s.CacheTTL <= 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.CheckTime)
-	defer cancel()
-	rep := s.Checker.Check(ctx, host)
 	s.mu.Lock()
-	if len(s.cache) > 10000 {
+	defer s.mu.Unlock()
+	if s.cache == nil {
 		s.cache = map[string]check.Report{}
 	}
+	if len(s.cache) >= cacheMax {
+		now := s.Now()
+		for k, v := range s.cache {
+			if now.Sub(v.CheckedAt) >= s.CacheTTL {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= cacheMax {
+			s.cache = map[string]check.Report{}
+		}
+	}
 	s.cache[host] = rep
-	s.mu.Unlock()
-	s.Log.Info("check", "host", host, "verdict", rep.Verdict, "pq", rep.PQ, "ms", rep.DurationMS, "problem", rep.Problem)
-	s.render(w, r, http.StatusOK, &rep, "")
+}
+
+// logCheck writes one line per fresh check. It records the name checked and
+// the outcome, never the client's address: the two are not joined anywhere.
+// The handshake counts feed the probe-error alarm (a CloudWatch metric
+// filter on these fields).
+func (s *Server) logCheck(rep check.Report) {
+	var errs, netErrs int
+	kinds := map[string]int{}
+	for _, h := range rep.Results {
+		if h.ErrKind == "" {
+			continue
+		}
+		errs++
+		kinds[h.ErrKind]++
+		switch h.ErrKind {
+		case "timeout", "refused", "reset", "other":
+			netErrs++
+		}
+	}
+	s.Log.Info("check", "host", rep.Host, "verdict", rep.Verdict, "pq", rep.PQ, "ms", rep.DurationMS,
+		"handshakes", len(rep.Results), "handshake_errors", errs, "handshake_network_errors", netErrs,
+		"error_kinds", kinds, "chains", len(rep.Chains), "problem", rep.Problem)
 }
 
 func (s *Server) tooMany(w http.ResponseWriter, r *http.Request, wait time.Duration, msg string) {
 	w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-	s.render(w, r, http.StatusTooManyRequests, nil, msg)
+	s.renderError(w, r, http.StatusTooManyRequests, msg)
 }
 
-func (s *Server) render(w http.ResponseWriter, r *http.Request, code int, rep *check.Report, msg string) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		if rep == nil {
-			json.NewEncoder(w).Encode(map[string]string{"error": msg})
-			return
-		}
-		json.NewEncoder(w).Encode(rep)
+func isAPI(r *http.Request) bool { return strings.HasPrefix(r.URL.Path, "/api/") }
+
+func (s *Server) renderError(w http.ResponseWriter, r *http.Request, code int, msg string) {
+	if isAPI(r) {
+		writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(code)
-	if err := s.Page.Execute(w, map[string]any{"Report": rep, "Message": msg}); err != nil {
-		s.Log.Error("render", "err", fmt.Sprint(err))
+	s.Web.Render(w, s.Log, code, "home", PageData{Message: msg, Input: r.URL.Query().Get("host")})
+}
+
+func (s *Server) renderReport(w http.ResponseWriter, r *http.Request, rep *check.Report, cached bool) {
+	if isAPI(r) {
+		writeJSON(w, http.StatusOK, rep)
+		return
 	}
+	s.Web.Render(w, s.Log, http.StatusOK, "result", PageData{Report: rep, Cached: cached, Input: rep.Host})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
 }

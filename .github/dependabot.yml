@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/deploy"]
+    schedule: { interval: weekly }
+    groups:
+      actions: { patterns: ["*"] }
+  - package-ecosystem: docker
+    directory: "/"
+    schedule: { interval: weekly }
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule: { interval: weekly }
+  - package-ecosystem: terraform
+    directories: ["/deploy/terraform/org", "/deploy/terraform/bootstrap", "/deploy/terraform/images", "/deploy/terraform/stage0"]
+    schedule: { interval: weekly }
+  - package-ecosystem: pip
+    directory: "/scripts/validate"
+    schedule: { interval: monthly }

@@ -1,0 +1,2 @@
+# For agreement.py and its tests.
+cryptography==50.0.1

@@ -1,3 +1,6 @@
+# Checks on every pull request and every push to main. Actions are pinned to
+# full commit SHAs (the comment gives the version); Dependabot proposes
+# updates.
 name: ci
 on:
   pull_request:
@@ -5,29 +8,89 @@ on:
     branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  go:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4 # pin to a full commit SHA in the real repository
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.27.x"
-      - run: test -z "$(gofmt -l .)"
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x" # the newest 1.27 patch; the image builds with golang:1.27 too
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
-      - run: go test -race -count=1 -coverprofile=cover.out ./...
-      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-      - run: go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@latest app -main cmd/selfcheck -json -output sbom.json
-      - uses: actions/upload-artifact@v4
+      - name: test (race detector, coverage)
+        run: go test -race -count=1 -coverprofile=cover.out ./...
+      - run: go tool cover -func=cover.out | tail -1
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: SBOM (CycloneDX)
+        run: go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -main cmd/selfcheck -json -output sbom.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: sbom.json
-  terraform:
+
+  python:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          terraform_version: "1.11.x"
-      - run: terraform -chdir=deploy/terraform/stage0 init -backend=false && terraform -chdir=deploy/terraform/stage0 validate
-      - run: terraform fmt -check -recursive deploy/terraform
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install -r scripts/validate/requirements.txt
+      - run: python -m unittest discover -s scripts/validate -v
+
+  rootstore:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Embedded Chrome Root Store matches the pinned Chromium commit
+        run: scripts/rootstore.sh verify-remote
+
+  terraform:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [org, bootstrap, images, stage0]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive -diff deploy/terraform/${{ matrix.dir }}
+      - run: terraform -chdir=deploy/terraform/${{ matrix.dir }} init -backend=false -input=false
+      - run: terraform -chdir=deploy/terraform/${{ matrix.dir }} validate
+
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build --build-arg REVISION=${{ github.sha }} -t selfcheck:ci .
+      - name: The image starts, serves the form and refuses an internal name
+        run: |
+          docker run -d --name selfcheck --read-only --cap-drop ALL -p 8080:8080 selfcheck:ci
+          for i in $(seq 1 20); do curl -fsS localhost:8080/healthz && break; sleep 1; done
+          curl -fsS localhost:8080/ | grep -q 'Will Chrome still trust'
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'localhost:8080/api/v0/check?host=localhost')" = 400
+          docker logs selfcheck | grep -q '"msg":"listening"'
+          docker logs selfcheck | grep -q '"revision":"${{ github.sha }}"'
+      - if: always()
+        run: docker logs selfcheck || true

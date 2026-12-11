@@ -9,9 +9,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"net"
 	"net/netip"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -190,3 +192,34 @@ func TestCostPerCheck(t *testing.T) {
 }
 
 var _ = net.Dialer{}
+
+type failing struct{ err error }
+
+func (f failing) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	return nil, f.err
+}
+
+// A lookup failure is reported without the resolver's address, which is
+// inside our VPC and has no business on a public page.
+func TestDNSProblemHidesResolver(t *testing.T) {
+	p := newPKI(t, "shop.example.com", elliptic.P384())
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{&net.DNSError{Err: "no such host", Name: "x.example", Server: "10.20.0.2:53", IsNotFound: true}, "no such host"},
+		{&net.DNSError{Err: "i/o timeout", Name: "x.example", Server: "10.20.0.2:53", IsTimeout: true}, "the lookup timed out"},
+		{&net.DNSError{Err: "server misbehaving", Name: "x.example", Server: "10.20.0.2:53", IsTemporary: true}, "temporarily"},
+		{errors.New("lookup x.example on 10.20.0.2:53: something else"), "the lookup failed"},
+	} {
+		ch := checker(p.store, 443)
+		ch.Resolver = failing{c.err}
+		rep := ch.Check(context.Background(), "x.example")
+		if !strings.Contains(rep.Problem, c.want) || strings.Contains(rep.Problem, "10.20.0.2") {
+			t.Errorf("%v: problem %q", c.err, rep.Problem)
+		}
+		if !rep.Deadline.Equal(deadline) {
+			t.Errorf("report deadline %v", rep.Deadline)
+		}
+	}
+}

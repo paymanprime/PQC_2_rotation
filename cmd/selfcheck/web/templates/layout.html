@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{block "title" .}}{{.Site.Name}}{{end}}</title>
+<meta name="description" content="Check whether Chrome will still trust a site's certificate chain on {{date .Site.Deadline}}, and whether it offers post-quantum key exchange.">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="site">
+<a class="brand" href="/">{{.Site.Name}}</a>
+<nav aria-label="Site"><a href="/about-probes">About our probes</a> <a href="/privacy">Privacy</a></nav>
+</header>
+<main>
+{{block "content" .}}{{end}}
+</main>
+<footer class="site">
+<p>Verdicts follow the Chrome Root Program's rule that, from {{datetime .Site.Deadline}}, Chrome will not trust a server certificate whose chain includes a CA certificate with an ECDSA P-256 key. Microsoft Edge follows the same date. Checked against the {{.Site.RootStore}}.</p>
+<p><a href="/about-probes">About our probes and opting out</a> · <a href="/privacy">Privacy</a> · JSON: <code>/api/v0/check?host=</code></p>
+</footer>
+</body>
+</html>
+{{define "form"}}
+<form class="check" action="/check" method="get" role="search">
+<label for="host">Hostname</label>
+<div class="row"><input id="host" name="host" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="www.example.com" value="{{.Input}}" required maxlength="2048">
+<button type="submit">Check</button></div>
+</form>
+{{end}}
