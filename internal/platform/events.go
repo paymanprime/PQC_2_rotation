@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/paymanprime/rotation_pqc/internal/awsconn"
+	"github.com/paymanprime/rotation_pqc/internal/cmk"
 	"github.com/paymanprime/rotation_pqc/internal/ghapp"
 	"github.com/paymanprime/rotation_pqc/internal/region"
 	"github.com/paymanprime/rotation_pqc/internal/scanjob"
@@ -92,6 +93,9 @@ type Platform struct {
 	GitLabHTTP func(caPEM string) (*http.Client, error) // nil: GuardedHTTP
 	Region     region.Deployment                        // this region and, when there are others, their hosts
 	Peers      *Peers                                   // tells the other regions' directories what this one records
+	// Stage 6.
+	Keyring *cmk.Keyring    // customer-managed keys; the worker only
+	Buckets CustomerBuckets // writes audit exports into customers' buckets
 }
 
 // Schedules. Recurring work is a chain of jobs, each queuing the next.
@@ -107,7 +111,8 @@ const (
 var Kinds = []string{"scan.repo", "scan.cloud", "pr.open", "evidence.close", "probe.endpoint", "tenant.purge",
 	"canary.window", "rotation.stage", "deploykey.replace",
 	"evidence.sign", "evidence.export", "pki.step", "planner.plan",
-	"gitlab.connect", "gitlab.scan", "mr.open", "resign.matrix", "region.redeliver"}
+	"gitlab.connect", "gitlab.scan", "mr.open", "resign.matrix", "region.redeliver",
+	"audit.export", "cmk.rewrap", "datakeys.plan"}
 
 func (p *Platform) now() time.Time {
 	if p.Now != nil {

@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -24,6 +26,18 @@ const (
 	US Region = "us"
 	EU Region = "eu"
 )
+
+// cellRe is what a deployment may be called: a shared region, or from
+// Stage 6 a dedicated cell, ded-NAME, which is a deployment of its own for
+// one customer and is routed to exactly like a region.
+var cellRe = regexp.MustCompile(`^(us|eu|ded-[a-z0-9][a-z0-9-]{1,23})$`)
+
+// Valid reports whether r names a shared region or a dedicated cell.
+func Valid(r string) bool { return cellRe.MatchString(r) }
+
+// Dedicated reports whether r is a dedicated cell: one customer's own
+// deployment, with its own GitHub App, which no other customer is offered.
+func (r Region) Dedicated() bool { return strings.HasPrefix(string(r), "ded-") }
 
 // Deployment describes the region this process runs in.
 type Deployment struct {

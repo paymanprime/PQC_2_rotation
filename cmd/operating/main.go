@@ -9,7 +9,9 @@
 // population.json is controls.Population as JSON: merged pull requests
 // with their approvals, production deploys with their approvers, periodic
 // records (access reviews, restore tests), vulnerabilities, days with a
-// signed evidence head, and joiners and leavers. The exports that fill it
+// signed evidence head, joiners and leavers, and from Stage 6 the support
+// sessions in the company's access logs with the support.access events in
+// the tenants' audit logs (SUP-1). The exports that fill it
 // come from GitHub, the evidence chain and the HR record; they are not
 // built yet (Stage 5 report, Section 15). It writes a Markdown report to
 // standard output and exits 1 if any control has an exception.

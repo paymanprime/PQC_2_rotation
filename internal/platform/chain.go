@@ -107,6 +107,11 @@ func (p *Platform) SignHead(ctx context.Context, tenant string) (*store.Head, er
 	if p.Heads == nil {
 		return nil, ErrNoSigner
 	}
+	// Stage 6: the audit log's head goes into the chain first, so this
+	// signature covers it too.
+	if err := p.anchorAudit(ctx, tenant); err != nil {
+		return nil, err
+	}
 	seq, hash, err := p.DB.LastEvidence(ctx, tenant)
 	if err != nil || seq == 0 {
 		return nil, err

@@ -118,3 +118,16 @@ func TestForwarder(t *testing.T) {
 	}
 	t.Logf("directory unavailable: 503; unknown installation with two regions: 503, handled nowhere until redelivered")
 }
+
+// TestDedicatedCell: a dedicated deployment is one more cell to the guard.
+func TestDedicatedCell(t *testing.T) {
+	d := Deployment{Here: US, Hosts: map[Region]string{EU: "https://eu.app.example", "ded-bigco": "https://bigco.app.example"}}
+	h := d.Guard(func(*http.Request) (Region, bool) { return "ded-bigco", true }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
+	r := httptest.NewRequest("GET", "/findings", nil)
+	r.Header.Set("Accept", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 421 || w.Header().Get("Location") != "https://bigco.app.example/findings" {
+		t.Fatal(w.Code, w.Header().Get("Location"))
+	}
+}

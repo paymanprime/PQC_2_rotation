@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/paymanprime/rotation_pqc/internal/auditlog"
 )
 
 // ChangeClosed marks the change on a branch closed when its pull request is
@@ -18,6 +20,11 @@ func (d *DB) ChangeClosed(ctx context.Context, tenant, branch string) (string, e
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
+		if err != nil {
+			return err
+		}
+		_, err = appendAudit(ctx, tx, tenant, time.Now(), auditlog.Event{Actor: Actor("system"), Action: "change.closed", Target: branch,
+			Details: map[string]any{"change": id, "outcome": "closed without merging"}})
 		return err
 	})
 	return id, err
@@ -76,6 +83,10 @@ func (d *DB) PurgeTenant(ctx context.Context, tenant string) (bool, error) {
 			return err
 		}
 		for _, q := range []string{
+			// Stage 6: SCIM, API tokens, audit export settings, customer keys
+			// (the audit log itself goes with the evidence, above).
+			`DELETE FROM scim_group`, `DELETE FROM scim_user`, `DELETE FROM scim_token`, `DELETE FROM scim_config`,
+			`DELETE FROM api_token`, `DELETE FROM audit_recipient`, `DELETE FROM cmk_key`,
 			// Stage 5: single sign-on, GitLab, re-signing.
 			`DELETE FROM sso_pending`, `DELETE FROM sso_identity`, `DELETE FROM sso_connection`,
 			`DELETE FROM gitlab_project`, `DELETE FROM gitlab_connection`, `DELETE FROM resign_release`,

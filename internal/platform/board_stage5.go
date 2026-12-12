@@ -162,19 +162,28 @@ func (b *Board) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := sc.Complete(ctx, &sso.Pending{State: q.Get("state"), Nonce: p.Nonce, Verifier: p.Verifier, Created: p.Created}, q)
 	if err != nil {
-		msg := "the identity provider's answer was refused"
+		msg, why := "the identity provider's answer was refused", "answer refused"
 		if errors.Is(err, sso.ErrDomain) {
-			msg = "your e-mail address is not in a domain this organisation allows"
+			msg, why = "your e-mail address is not in a domain this organisation allows", "domain not allowed"
 		}
+		b.P.audit(ctx, p.Tenant, "system", "auth.signin_failed", "board", map[string]any{"via": "sso", "reason": why}, withIP(r))
 		http.Error(w, msg, http.StatusForbidden)
 		return
 	}
 	now := b.now()
 	role, err := b.P.DB.SignedIn(ctx, p.Tenant, id.Issuer, id.Subject, id.Email, now)
+	if errors.Is(err, store.ErrNotProvisioned) {
+		// Stage 6: with SCIM on, only people the directory has assigned
+		// and not deactivated sign in.
+		b.P.audit(ctx, p.Tenant, id.Email, "auth.signin_failed", "board", map[string]any{"via": "sso", "reason": "not provisioned by the directory"}, withIP(r))
+		http.Error(w, "your organisation's directory has not given you access to Rotation Autopilot; ask its administrator", http.StatusForbidden)
+		return
+	}
 	if err != nil {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	b.P.audit(ctx, p.Tenant, id.Email, "auth.signin", "board", map[string]any{"via": "sso", "role": role}, withIP(r))
 	name, _ := b.P.DB.TenantName(ctx, p.Tenant)
 	life := min(b.Lifetime, MaxSSOSession)
 	s := session{Login: id.Email, Tenants: []string{p.Tenant}, Names: []string{name}, Roles: []string{role}, CSRF: random(),
@@ -199,11 +208,29 @@ member grants member rights. Every change on this page is a record in the eviden
 {{else}}<p class="muted small">Enforcement is turned on or off only from a session signed in through the provider, so that a provider that does not work cannot lock everyone out.
 <a href="/sso/{{$.Tenant}}/login">Sign in through it</a>.</p>{{end}}</div>
 {{if .People}}<table><tr><th>Person</th><th>Role</th><th>First and last sign-in</th><th></th></tr>
-{{range .People}}<tr><td>{{.Email}}<div class="muted small"><code>{{.Subject}}</code></div></td><td><span class="b {{if eq .Role "member"}}go{{else}}plain{{end}}">{{.Role}}</span></td>
+{{range .People}}<tr><td>{{.Email}}<div class="muted small"><code>{{.Subject}}</code></div></td><td><span class="b {{if eq .Role "member"}}go{{else if eq .Role "no access"}}bad{{else}}plain{{end}}">{{.Role}}</span></td>
 <td class="small">{{.FirstLogin.UTC.Format "2 Jan 2006"}} · {{.LastLogin.UTC.Format "2 Jan 2006 15:04"}}</td>
-<td><form class="inline" method="post" action="access/role"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="issuer" value="{{.Issuer}}">
+<td>{{if $.Content.SCIM}}<span class="muted small">set by your directory</span>{{else}}<form class="inline" method="post" action="access/role"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="issuer" value="{{.Issuer}}">
 <input type="hidden" name="subject" value="{{.Subject}}"><input type="hidden" name="role" value="{{if eq .Role "member"}}viewer{{else}}member{{end}}">
-<button class="quiet">{{if eq .Role "member"}}Make viewer{{else}}Make member{{end}}</button></form></td></tr>{{end}}</table>{{end}}
+<button class="quiet">{{if eq .Role "member"}}Make viewer{{else}}Make member{{end}}</button></form>{{end}}</td></tr>{{end}}</table>{{end}}
+<h2>Provisioning from your directory (SCIM)</h2>
+<p class="muted small">With SCIM, your directory decides who may sign in and with which role: only people it has assigned to the
+application sign in through the provider, people in the members group are members and everyone else it assigns is a viewer.
+Deactivating someone there ends their sessions at the next request and revokes the API tokens they made. Tested with Okta and Microsoft Entra ID.</p>
+{{with .SCIM}}<div class="card"><dl><dt>Endpoint</dt><dd><code>{{$.Content.SCIMURL}}</code></dd>
+<dt>Members group</dt><dd>{{.MemberGroup}}</dd><dt>People</dt><dd>{{.Active}} active of {{.Users}} provisioned</dd>
+<dt>Tokens</dt><dd>{{if .Tokens}}{{.Tokens}} in use{{else}}<span class="b warn">none</span>: the directory cannot send changes{{end}}</dd>
+<dt>Changed</dt><dd class="small">{{.ChangedAt.UTC.Format "2 Jan 2006 15:04"}} UTC by {{.ChangedBy}}</dd></dl>
+{{if .Tokens}}<form method="post" action="access/scim/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><p><button class="danger">Revoke the SCIM tokens</button></p></form>{{end}}</div>
+{{with $.Content.SCIMUsers}}<table><tr><th>Directory user</th><th>State</th><th>Role</th></tr>
+{{range .}}<tr><td>{{.UserName}}{{if ne .Email .UserName}}<div class="muted small">{{.Email}}</div>{{end}}</td>
+<td>{{if .Active}}<span class="b done">active</span>{{else}}<span class="b bad">deactivated</span>{{end}}</td>
+<td><span class="b {{if .Member}}go{{else}}plain{{end}}">{{if .Member}}member{{else}}viewer{{end}}</span></td></tr>{{end}}</table>{{end}}{{end}}
+<div class="card"><form method="post" action="access/scim"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<label for="mg">Group whose people are members</label><input type="text" id="mg" name="member_group" value="{{with .SCIM}}{{.MemberGroup}}{{else}}Autopilot members{{end}}">
+<p><button>{{if .SCIM}}Issue a new token{{else}}Turn on SCIM{{end}}</button></p>
+<p class="muted small">The token is shown once. {{if .SCIM}}Older tokens keep working until you revoke them.{{else}}From the moment it is
+on, a person the directory has not assigned cannot sign in through the provider, so set up provisioning in the directory straight away.{{end}}</p></form></div>
 {{end}}
 <div class="card"><form method="post" action="access/sso"><input type="hidden" name="csrf" value="{{$.CSRF}}">
 <p><b>{{if .SSO}}Replace the identity provider{{else}}Connect an OpenID Connect identity provider{{end}}</b></p>
@@ -225,6 +252,10 @@ func (b *Board) accessPage(w http.ResponseWriter, r *http.Request) {
 	if c, err := b.P.DB.SSO(ctx, t); err == nil {
 		content["SSO"] = c
 		content["People"], _ = b.P.DB.SSOIdentities(ctx, t)
+		if sc, err := b.P.DB.SCIM(ctx, t); err == nil {
+			content["SCIM"], content["SCIMURL"] = sc, b.BaseURL+"/scim/v2"
+			content["SCIMUsers"], _ = b.P.DB.SCIMUsers(ctx, t, 200)
+		}
 	} else if !errors.Is(err, store.ErrNotFound) {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return
@@ -325,6 +356,10 @@ func (b *Board) setRole(w http.ResponseWriter, r *http.Request) {
 	role := f.Get("role")
 	if role != "viewer" && role != "member" {
 		b.say(w, s, t, "A role is viewer or member.")
+		return
+	}
+	if _, err := b.P.DB.SCIM(r.Context(), t); err == nil {
+		b.say(w, s, t, "Your directory manages roles through SCIM: add the person to, or remove them from, the members group there.")
 		return
 	}
 	if err := b.P.DB.SetSSORole(r.Context(), t, f.Get("issuer"), f.Get("subject"), role, s.Login, b.now()); err != nil {
@@ -507,7 +542,7 @@ func (b *Board) removeGitLab(w http.ResponseWriter, r *http.Request) {
 		b.fail(w, s, t, err)
 		return
 	}
-	if err := b.P.DB.RemoveGitLabConnection(r.Context(), t, id, b.now()); err != nil {
+	if err := b.P.DB.RemoveGitLabConnection(r.Context(), t, id, s.Login, b.now()); err != nil {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -705,7 +740,9 @@ func (b *Board) pendingSetup(w http.ResponseWriter, r *http.Request, user int64,
 	tok, _ := json.Marshal(st)
 	var regions []string
 	for reg := range b.P.Region.Hosts {
-		regions = append(regions, string(reg))
+		if !reg.Dedicated() { // a dedicated cell has its own App; it is never offered here
+			regions = append(regions, string(reg))
+		}
 	}
 	slices.Sort(regions)
 	slices.Reverse(regions) // us first
@@ -728,7 +765,7 @@ func (b *Board) chooseRegion(w http.ResponseWriter, r *http.Request) {
 	}
 	reg := region.Region(r.PostForm.Get("region"))
 	host, known := b.P.Region.Hosts[reg]
-	if !known {
+	if !known || reg.Dedicated() {
 		http.Error(w, "unknown region", http.StatusBadRequest)
 		return
 	}

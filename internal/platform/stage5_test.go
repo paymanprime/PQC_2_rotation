@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/cookiejar"
@@ -527,7 +528,16 @@ func TestTwoRegions(t *testing.T) {
 	euSrv := httptest.NewUnstartedServer(nil)
 	euSrv.Start()
 	t.Cleanup(euSrv.Close)
-	hosts := map[region.Region]string{region.US: us.srv.URL, region.EU: euSrv.URL}
+	// Stage 6: a dedicated cell is a peer too (its directory learns where
+	// tenants are), but never offered to another customer's installation.
+	var dedHeard []string
+	dedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		dedHeard = append(dedHeard, string(b))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(dedSrv.Close)
+	hosts := map[region.Region]string{region.US: us.srv.URL, region.EU: euSrv.URL, "ded-bigco": dedSrv.URL}
 	dirKey := []byte("directory-key-shared-by-regions-0123")
 	us.p.Region, eu.Region = region.Deployment{Here: region.US, Hosts: hosts}, region.Deployment{Here: region.EU, Hosts: hosts}
 	us.p.Peers = &Peers{Key: dirKey, Here: region.US, Hosts: hosts, Client: http.DefaultClient}
@@ -563,8 +573,11 @@ func TestTwoRegions(t *testing.T) {
 	_, err := alice.Get(us.srv.URL + "/github/setup?installation_id=7&setup_action=install")
 	code, page := get(t, alice, strings.TrimPrefix(err.(*url.Error).Err.Error(), "redirect:"))
 	tok := regexp.MustCompile(`name="token" value="([^"]+)"`).FindStringSubmatch(page)
-	if code != 200 || tok == nil || !strings.Contains(page, "European Union") {
+	if code != 200 || tok == nil || !strings.Contains(page, "European Union") || strings.Contains(page, "ded-bigco") {
 		t.Fatalf("region page: %d\n%s", code, page)
+	}
+	if code, _, _ := post(t, alice, us.srv.URL+"/github/setup", url.Values{"token": {tok[1]}, "region": {"ded-bigco"}}); code != 400 {
+		t.Fatalf("an installation chose another customer's dedicated cell: %d", code)
 	}
 	if code, _, _ := post(t, alice, us.srv.URL+"/github/setup", url.Values{"token": {tok[1] + "x"}, "region": {"eu"}}); code != 403 {
 		t.Fatalf("forged token: %d", code)
@@ -582,6 +595,9 @@ func TestTwoRegions(t *testing.T) {
 	}
 	if r, _ := euDB.Directory(ctx, "github:7"); r != "eu" {
 		t.Fatalf("EU directory: %q", r)
+	}
+	if len(dedHeard) != 1 || !strings.Contains(dedHeard[0], `"github:7"`) {
+		t.Fatalf("the dedicated cell's directory heard %v", dedHeard)
 	}
 	if fmt.Sprint(us.gh.Redelivered) != "[3 2]" {
 		t.Fatalf("redelivered %v", us.gh.Redelivered)

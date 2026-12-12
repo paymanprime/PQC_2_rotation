@@ -107,4 +107,17 @@ func TestLoadStage5(t *testing.T) {
 	if len(hosts) != 2 || hosts["eu"] != "https://eu.app.example.com" {
 		t.Fatal(hosts)
 	}
+	// Stage 6: a dedicated cell is a deployment of its own, named ded-NAME,
+	// and the shared regions can route to it.
+	web["AUTOPILOT_REGION"] = "ded-bigco"
+	web["PEER_HOSTS"] = "us=https://app.example.com,eu=https://eu.app.example.com,ded-bigco=https://bigco.app.example.com"
+	if c, err = Load("web", get); err != nil || c.Region5 != "ded-bigco" {
+		t.Fatal(c.Region5, err)
+	}
+	for _, bad := range []string{"ded-", "ded-Big", "ded-" + strings.Repeat("x", 25), "dedicated"} {
+		web["AUTOPILOT_REGION"] = bad
+		if _, err := Load("web", get); err == nil {
+			t.Fatalf("AUTOPILOT_REGION=%s accepted", bad)
+		}
+	}
 }

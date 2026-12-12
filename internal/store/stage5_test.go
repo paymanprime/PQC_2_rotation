@@ -234,7 +234,7 @@ func TestGitLabStore(t *testing.T) {
 		t.Fatal("a delivery was processed twice")
 	}
 
-	if err := d.RemoveGitLabConnection(ctx, a, id, now); err != nil {
+	if err := d.RemoveGitLabConnection(ctx, a, id, "github:alice", now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.GitLabConnectionTenant(ctx, id); err != ErrNotFound {

@@ -383,6 +383,7 @@ func (b *Board) requestExport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	b.P.audit(r.Context(), t, s.Login, "export.created", "evidence", map[string]any{"kind": "evidence package"}, withIP(r))
 	http.Redirect(w, r, "/t/"+t+"/evidence?done=export", http.StatusSeeOther)
 }
 
@@ -444,6 +445,7 @@ func (b *Board) setPlanner(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	b.P.audit(r.Context(), t, s.Login, "settings.changed", "model planner", map[string]any{"enabled": on}, withIP(r))
 	http.Redirect(w, r, "/t/"+t+"/evidence?done=planner", http.StatusSeeOther)
 }
 

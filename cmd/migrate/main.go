@@ -20,6 +20,12 @@
 //	                                 and sealed with DATA_KEYS
 //	migrate sso enforce TENANT on|off
 //	                                 break glass: change enforcement when the provider cannot be signed in through
+//
+// Stage 6:
+//
+//	migrate support access TENANT TICKET PERSON REASON...
+//	                                 record, before opening a tenant's data, that PERSON of the company's staff is
+//	                                 doing so for TICKET; the record is in the tenant's own audit log (SUP-1)
 package main
 
 import (
@@ -162,9 +168,19 @@ func command(ctx context.Context, db *sql.DB, args []string, getenv func(string)
 			fmt.Fprintf(out, "single sign-on enforcement %s for %s (recorded in its evidence chain)\n", args[3], args[2])
 			return nil
 		}
+	case "support":
+		if len(args) >= 6 && args[1] == "access" {
+			d := &store.DB{SQL: db}
+			seq, err := d.SupportAccess(ctx, args[2], args[4], args[3], strings.Join(args[5:], " "), time.Now())
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "support.access recorded as event %d of %s's audit log (ticket %s, %s)\n", seq, args[2], args[3], args[4])
+			return nil
+		}
 	}
 	return fmt.Errorf("usage: migrate [apply | status | optout add DOMAIN REASON | optout remove DOMAIN | optout list | " +
-		"tenant add NAME | sso set TENANT ISSUER CLIENT_ID DOMAINS | sso enforce TENANT on|off]")
+		"tenant add NAME | sso set TENANT ISSUER CLIENT_ID DOMAINS | sso enforce TENANT on|off | support access TENANT TICKET PERSON REASON]")
 }
 
 // addTenant creates a tenant in this database's region and has the other

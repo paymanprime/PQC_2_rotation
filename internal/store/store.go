@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/paymanprime/rotation_pqc/internal/auditlog"
 )
 
 type DB struct{ SQL *sql.DB }
@@ -357,7 +359,18 @@ func (d *DB) ChangeStatus(ctx context.Context, tenant, id, status string) error 
 
 func (d *DB) ChangeOpened(ctx context.Context, tenant, id, commit string, pr int) error {
 	return d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE change SET status = 'open', commit_sha = $2, pr_number = $3, updated_at = now() WHERE id = $1`, id, commit, pr)
+		var branch, was string
+		if err := tx.QueryRowContext(ctx, `SELECT branch, status FROM change WHERE id = $1`, id).Scan(&branch, &was); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE change SET status = 'open', commit_sha = $2, pr_number = $3, updated_at = now() WHERE id = $1`, id, commit, pr); err != nil {
+			return err
+		}
+		if was == "open" {
+			return nil // updated, not opened
+		}
+		_, err := appendAudit(ctx, tx, tenant, time.Now(), auditlog.Event{Actor: Actor("system"), Action: "change.opened", Target: branch,
+			Details: map[string]any{"change": id, "request": pr, "commit": commit}})
 		return err
 	})
 }
@@ -371,6 +384,11 @@ func (d *DB) ChangeMerged(ctx context.Context, tenant, branch string) (string, e
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
+		if err != nil {
+			return err
+		}
+		_, err = appendAudit(ctx, tx, tenant, time.Now(), auditlog.Event{Actor: Actor("system"), Action: "change.closed", Target: branch,
+			Details: map[string]any{"change": id, "outcome": "merged"}})
 		return err
 	})
 	return id, err

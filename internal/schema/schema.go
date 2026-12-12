@@ -140,7 +140,7 @@ func Apply(ctx context.Context, db *sql.DB) ([]string, error) {
 
 // AppendOnly are the tables the services may insert into but never
 // update or delete from.
-var AppendOnly = []string{"evidence_record", "evidence_head", "evidence_key", "evidence_export"}
+var AppendOnly = []string{"evidence_record", "evidence_head", "evidence_key", "evidence_export", "audit_event", "audit_export"}
 
 var roleRe = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 
@@ -251,12 +251,16 @@ func SCRAMVerifier(password string, salt []byte, iter int) (string, error) {
 	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", iter, b64(salt), b64(stored[:]), b64(server)), nil
 }
 
+// CellRe is a deployment cell's name (Stage 6): a region's shared cell
+// (us, eu) or a dedicated one (ded-<name>), as migration 008 checks it.
+var CellRe = regexp.MustCompile(`^(us|eu|ded-[a-z0-9][a-z0-9-]{1,23})$`)
+
 // SetRegion records which region this database serves (Stage 5). It is
 // set once: a database that serves one region refuses another, so a
 // misconfigured task cannot relabel a deployment's tenants.
 func SetRegion(ctx context.Context, db *sql.DB, region string) error {
-	if region != "us" && region != "eu" {
-		return fmt.Errorf("region %q: want us or eu", region)
+	if !CellRe.MatchString(region) {
+		return fmt.Errorf("region %q: want us, eu or a dedicated cell ded-<name>", region)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO deployment (region) VALUES ($1) ON CONFLICT (only_row) DO NOTHING`, region); err != nil {
 		return err

@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/paymanprime/rotation_pqc/internal/auditlog"
 )
 
 // --- Regions (S5.6) -----------------------------------------------------
@@ -88,6 +90,10 @@ func (d *DB) SetSSO(ctx context.Context, tenant string, c SSOConnection, now tim
 			tenant, c.Issuer, c.ClientID, c.SecretSealed, strings.Join(c.AllowedDomains, ","), c.ChangedBy, now); err != nil {
 			return err
 		}
+		if _, err := appendAudit(ctx, tx, tenant, now, auditlog.Event{Actor: Actor(c.ChangedBy), Action: "sso.connection_changed", Target: c.Issuer,
+			Details: map[string]any{"client_id": c.ClientID, "allowed_domains": c.AllowedDomains}}); err != nil {
+			return err
+		}
 		return accessChange(ctx, tx, tenant, "sso/connection", now,
 			map[string]any{"what": "identity provider set", "issuer": c.Issuer, "client_id": c.ClientID, "allowed_domains": c.AllowedDomains, "by": c.ChangedBy, "enforced": false})
 	})
@@ -102,6 +108,9 @@ func (d *DB) SetSSOEnforced(ctx context.Context, tenant string, on bool, by stri
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
+		}
+		if _, err := appendAudit(ctx, tx, tenant, now, auditlog.Event{Actor: Actor(by), Action: "sso.enforcement_changed", Details: map[string]any{"enforced": on}}); err != nil {
+			return err
 		}
 		return accessChange(ctx, tx, tenant, "sso/enforced", now, map[string]any{"what": "single sign-on enforcement", "enforced": on, "by": by})
 	})
@@ -160,16 +169,37 @@ type SSOIdentity struct {
 
 // SignedIn records a sign-in: a first one joins as a viewer. It returns
 // the person's role.
+//
+// When the tenant provisions through SCIM (Stage 6), the directory decides
+// instead: a person it does not list as active is refused
+// (ErrNotProvisioned), and membership of its member group makes a member.
 func (d *DB) SignedIn(ctx context.Context, tenant, issuer, subject, email string, now time.Time) (string, error) {
 	var role string
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `INSERT INTO sso_identity (tenant_id, issuer, subject, email, first_login, last_login) VALUES ($1, $2, $3, $4, $5, $5)
+		if err := tx.QueryRowContext(ctx, `INSERT INTO sso_identity (tenant_id, issuer, subject, email, first_login, last_login) VALUES ($1, $2, $3, $4, $5, $5)
 			ON CONFLICT (tenant_id, issuer, subject) DO UPDATE SET email = EXCLUDED.email, last_login = EXCLUDED.last_login RETURNING role`,
-			tenant, issuer, subject, email, now).Scan(&role)
+			tenant, issuer, subject, email, now).Scan(&role); err != nil {
+			return err
+		}
+		r, err := scimRole(ctx, tx, email)
+		if errors.Is(err, ErrNotFound) {
+			return ErrNotProvisioned
+		}
+		if r != "" {
+			role = r
+		}
+		return err
 	})
 	return role, err
 }
 
+// ErrNotProvisioned: the tenant's directory (SCIM) does not list the
+// person as active.
+var ErrNotProvisioned = errors.New("not provisioned by the organisation's directory")
+
+// SSOIdentities lists the people who have signed in through the provider,
+// each with the role that applies now: with SCIM (Stage 6) the directory's,
+// and "no access" for someone it does not list as active.
 func (d *DB) SSOIdentities(ctx context.Context, tenant string) ([]SSOIdentity, error) {
 	var out []SSOIdentity
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
@@ -177,15 +207,30 @@ func (d *DB) SSOIdentities(ctx context.Context, tenant string) ([]SSOIdentity, e
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var i SSOIdentity
 			if err := rows.Scan(&i.Issuer, &i.Subject, &i.Email, &i.Role, &i.FirstLogin, &i.LastLogin); err != nil {
+				rows.Close()
 				return err
 			}
 			out = append(out, i)
 		}
-		return rows.Err()
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for k := range out {
+			role, err := scimRole(ctx, tx, out[k].Email)
+			switch {
+			case errors.Is(err, ErrNotFound):
+				out[k].Role = "no access"
+			case err != nil:
+				return err
+			case role != "":
+				out[k].Role = role
+			}
+		}
+		return nil
 	})
 	return out, err
 }
@@ -202,6 +247,10 @@ func (d *DB) SetSSORole(ctx context.Context, tenant, issuer, subject, role, by s
 			return ErrNotFound
 		}
 		if err != nil {
+			return err
+		}
+		if _, err := appendAudit(ctx, tx, tenant, now, auditlog.Event{Actor: Actor(by), Action: "member.role_changed", Target: email,
+			Details: map[string]any{"role": role, "issuer": issuer, "subject": subject}}); err != nil {
 			return err
 		}
 		return accessChange(ctx, tx, tenant, "sso/role", now,
@@ -265,6 +314,11 @@ func (d *DB) AddGitLabConnection(ctx context.Context, tenant string, c GitLabCon
 		if err != nil && strings.Contains(err.Error(), "gitlab_connection_tenant_id_base_url_namespace_key") {
 			return fmt.Errorf("%s on %s is already connected", c.Namespace, c.BaseURL)
 		}
+		if err != nil {
+			return err
+		}
+		_, err = appendAudit(ctx, tx, tenant, time.Now(), auditlog.Event{Actor: Actor(c.CreatedBy), Action: "connection.added", Target: "gitlab " + c.Namespace,
+			Details: map[string]any{"instance": c.BaseURL, "kind": c.Kind, "connection": c.ID}})
 		return err
 	})
 }
@@ -330,9 +384,18 @@ func (d *DB) GitLabConnected(ctx context.Context, tenant, id, state, note string
 
 // RemoveGitLabConnection stops using a connection; its projects' open
 // findings are resolved.
-func (d *DB) RemoveGitLabConnection(ctx context.Context, tenant, id string, now time.Time) error {
+func (d *DB) RemoveGitLabConnection(ctx context.Context, tenant, id, by string, now time.Time) error {
 	return d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE gitlab_connection SET state = 'removed', token_sealed = '\x00', hook_sealed = NULL, signing_sealed = NULL WHERE id = $1`, id); err != nil {
+		var ns string
+		if err := tx.QueryRowContext(ctx, `UPDATE gitlab_connection SET state = 'removed', token_sealed = '\x00', hook_sealed = NULL, signing_sealed = NULL
+			WHERE id = $1 RETURNING namespace`, id).Scan(&ns); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if _, err := appendAudit(ctx, tx, tenant, now, auditlog.Event{Actor: Actor(by), Action: "connection.removed", Target: "gitlab " + ns,
+			Details: map[string]any{"connection": id}}); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE gitlab_project SET removed_at = $2 WHERE connection_id = $1 AND removed_at IS NULL`, id, now); err != nil {
@@ -540,10 +603,20 @@ func (d *DB) SSOEnforced(ctx context.Context, tenant string) (bool, error) {
 func (d *DB) SSORole(ctx context.Context, tenant, issuer, subject string) (string, error) {
 	var role string
 	err := d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `SELECT i.role FROM sso_identity i JOIN sso_connection c ON c.tenant_id = i.tenant_id AND c.issuer = i.issuer
-			WHERE i.issuer = $1 AND i.subject = $2`, issuer, subject).Scan(&role)
+		var email string
+		err := tx.QueryRowContext(ctx, `SELECT i.role, i.email FROM sso_identity i JOIN sso_connection c ON c.tenant_id = i.tenant_id AND c.issuer = i.issuer
+			WHERE i.issuer = $1 AND i.subject = $2`, issuer, subject).Scan(&role, &email)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		// With SCIM, the directory decides on every request: a person it
+		// deactivated is signed out at once.
+		r, err := scimRole(ctx, tx, email)
+		if r != "" {
+			role = r
 		}
 		return err
 	})

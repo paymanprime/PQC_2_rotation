@@ -87,6 +87,12 @@ func (p *Platform) dispatch(ctx context.Context, j *store.Job) (err error) {
 		err = p.resignMatrix(ctx, j)
 	case "region.redeliver":
 		err = p.regionJob(ctx, j)
+	case "audit.export":
+		err = p.auditExport(ctx, j)
+	case "cmk.rewrap":
+		err = p.cmkRewrap(ctx, j)
+	case "datakeys.plan":
+		err = p.planSOPS(ctx, j)
 	default:
 		err = fmt.Errorf("no handler for %s", j.Kind)
 	}
@@ -427,6 +433,8 @@ func Title(f scanjob.Finding) string {
 		return fmt.Sprintf("Use %s keys for %s (Chrome P-256 CA deadline)", f.Target, f.Subject)
 	case "ssh":
 		return "Offer post-quantum SSH key exchange first: " + f.Subject
+	case "data":
+		return "Encrypt to post-quantum recipients only: " + f.Subject
 	}
 	return "Offer hybrid post-quantum TLS key exchange: " + f.Subject
 }

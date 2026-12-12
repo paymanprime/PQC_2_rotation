@@ -78,7 +78,7 @@ type Config struct {
 	// Stage 5, optional: without DATA_KEYS, GitLab and single sign-on are
 	// off; without PEER_HOSTS there is one region.
 	DataKeys     string // DATA_KEYS: id:base64,... AES-256 keys; the first seals, all open
-	Region5      string // AUTOPILOT_REGION: us or eu (default us)
+	Region5      string // AUTOPILOT_REGION: us, eu or (Stage 6) a dedicated cell ded-NAME (default us)
 	PeerHosts    string // PEER_HOSTS: us=https://app.example.com,eu=https://eu.app.example.com
 	DirectoryKey string // DIRECTORY_KEY: shared by the regions' internal directory endpoint
 }
@@ -241,6 +241,11 @@ func main() {
 	p.Sandbox = &platform.Fargate{AWS: aws, Region: c.Region, Cluster: c.Cluster, TaskDefinition: c.TaskDefinition, Container: "scan",
 		Subnets: c.Subnets, SecurityGroups: c.SecurityGroups, Bucket: c.Bucket, HTTP: hc, Poll: 3 * time.Second, Timeout: 12 * time.Minute}
 	p.Blobs = &platform.S3Blobs{AWS: aws, Region: c.Region, Bucket: c.Bucket, HTTP: hc}
+	// Stage 6: tenants with their own KMS key have their kept objects
+	// sealed under it; audit exports go to customers' buckets.
+	p.Keyring = p.NewKeyring(platform.AWSKMS{C: aws})
+	p.Blobs = &platform.CMKBlobs{Inner: p.Blobs, P: p}
+	p.Buckets = platform.S3CustomerBuckets{Creds: creds, HTTP: hc}
 	if err := stage4(ctx, p, c, aws, creds, hc, log); err != nil {
 		log.Error("stage 4 configuration", "err", err)
 		os.Exit(1)
@@ -325,8 +330,8 @@ func stage4(ctx context.Context, p *platform.Platform, c Config, aws *awsconn.Cl
 
 // checkStage5 validates the Stage 5 settings; all are optional.
 func (c Config) checkStage5() error {
-	if c.Region5 != "us" && c.Region5 != "eu" {
-		return fmt.Errorf("AUTOPILOT_REGION %q: want us or eu", c.Region5)
+	if !region.Valid(c.Region5) {
+		return fmt.Errorf("AUTOPILOT_REGION %q: want us, eu or a dedicated cell ded-NAME", c.Region5)
 	}
 	if c.DataKeys != "" {
 		if _, err := seal.Parse(c.DataKeys); err != nil {
@@ -353,8 +358,8 @@ func peerHosts(s string) (map[region.Region]string, error) {
 	out := map[region.Region]string{}
 	for _, kv := range list(s) {
 		k, v, ok := strings.Cut(kv, "=")
-		if !ok || (k != "us" && k != "eu") || !strings.HasPrefix(v, "https://") || strings.HasSuffix(v, "/") {
-			return nil, fmt.Errorf("PEER_HOSTS entry %q: want us=https://host or eu=https://host", kv)
+		if !ok || !region.Valid(k) || !strings.HasPrefix(v, "https://") || strings.HasSuffix(v, "/") {
+			return nil, fmt.Errorf("PEER_HOSTS entry %q: want us=https://host, eu=https://host or ded-NAME=https://host", kv)
 		}
 		out[region.Region(k)] = v
 	}

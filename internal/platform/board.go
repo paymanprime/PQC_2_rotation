@@ -155,6 +155,7 @@ func (b *Board) Routes(webhookSecrets [][]byte) http.Handler {
 	b.stage4Routes(mux)
 	b.rolloutRoutes(mux)
 	b.stage5Routes(mux)
+	b.stage6Routes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return headers(b.regionGuard(mux))
 }
@@ -223,6 +224,7 @@ func (b *Board) callback(w http.ResponseWriter, r *http.Request) {
 	s := session{User: id.UserID, Login: id.Login, CSRF: random(), Exp: b.now().Add(b.Lifetime).Unix()}
 	for _, t := range ts {
 		s.Tenants, s.Names = append(s.Tenants, t.ID), append(s.Names, t.Name)
+		b.P.audit(ctx, t.ID, id.Login, "auth.signin", "board", map[string]any{"via": "github"}, withIP(r))
 	}
 	v, _ := json.Marshal(s)
 	b.cookie(w, "ap_session", b.sign(v), b.Lifetime)
@@ -284,6 +286,7 @@ type page struct {
 	Others  []store.TenantRef // the other tenants the session may open
 	CSRF    string
 	Flash   string
+	Alert   template.HTML // Stage 6: something the organisation must fix, shown above every page that sets it
 	Content any
 }
 
@@ -339,6 +342,7 @@ var funcs = template.FuncMap{
 	},
 	"sentence": sentence,
 	"human":    human,
+	"inc":      func(i int) int { return i + 1 },
 	"date": func(t *time.Time) string {
 		if t == nil {
 			return ""
@@ -368,7 +372,7 @@ var layout = template.Must(template.New("layout").Funcs(funcs).Parse(`{{define "
 --bad:#b42318;--bad-bg:#fdecea;--warn:#9a5b00;--warn-bg:#fff4e0;--go:#1f6f43;--go-bg:#e6f4ec;--done:#475467;--done-bg:#eef0f3}
 *{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
 header{background:var(--card);border-bottom:1px solid var(--line)}
-.bar{max-width:72rem;margin:0 auto;padding:.7rem 1.25rem;display:flex;gap:1rem;align-items:center;flex-wrap:wrap}
+.bar{max-width:72rem;margin:0 auto;padding:.7rem 1.25rem;display:flex;gap:.8rem;align-items:center;flex-wrap:wrap}
 .brand{font-weight:650;letter-spacing:-.01em;margin-right:auto}.brand small{color:var(--muted);font-weight:400;margin-left:.5rem}
 .who{color:var(--muted);font-size:.9rem}
 main{max-width:72rem;margin:0 auto;padding:1.5rem 1.25rem 4rem}
@@ -397,12 +401,12 @@ label{display:block;font-weight:600;margin:.4rem 0 .25rem}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1rem;margin:0}dt{color:var(--muted)}dd{margin:0}
 </style>
 <header><div class="bar"><span class="brand">Rotation Autopilot{{with .Name}}<small>{{.}}</small>{{end}}</span>
-{{with .Tenant}}<a class="small" href="/t/{{.}}/">Queue</a><a class="small" href="/t/{{.}}/rollouts">Rollouts</a><a class="small" href="/t/{{.}}/pki">PKI</a><a class="small" href="/t/{{.}}/evidence">Evidence</a><a class="small" href="/t/{{.}}/runners">Runners</a><a class="small" href="/t/{{.}}/gitlab">GitLab</a><a class="small" href="/t/{{.}}/releases">Releases</a><a class="small" href="/t/{{.}}/access">Access</a>{{end}}
+{{with .Tenant}}<a class="small" href="/t/{{.}}/">Queue</a><a class="small" href="/t/{{.}}/rollouts">Rollouts</a><a class="small" href="/t/{{.}}/pki">PKI</a><a class="small" href="/t/{{.}}/data">Data</a><a class="small" href="/t/{{.}}/evidence">Evidence</a><a class="small" href="/t/{{.}}/runners">Runners</a><a class="small" href="/t/{{.}}/gitlab">GitLab</a><a class="small" href="/t/{{.}}/releases">Releases</a><a class="small" href="/t/{{.}}/access">Access</a><a class="small" href="/t/{{.}}/audit">Audit</a>{{end}}
 {{range .Others}}<a class="small" href="/t/{{.ID}}/">Switch to {{.Name}}</a>{{end}}
-{{if .Login}}<span class="who">Signed in as {{.Login}}</span>
+{{if .Login}}<span class="who" title="Signed in as {{.Login}}">{{.Login}}</span>
 <form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet">Sign out</button></form>{{end}}
 </div></header>
-<main>{{with .Flash}}<div class="card flash">{{.}}</div>{{end}}{{template "content" .}}</main></html>{{end}}`))
+<main>{{with .Alert}}<div class="card err">{{.}}</div>{{end}}{{with .Flash}}<div class="card flash">{{.}}</div>{{end}}{{template "content" .}}</main></html>{{end}}`))
 
 func pageTemplate(content string) *template.Template {
 	return template.Must(template.Must(layout.Clone()).Parse(`{{define "content"}}` + content + `{{end}}`))
@@ -594,13 +598,14 @@ func (b *Board) runnerToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	b.P.audit(r.Context(), t, s.Login, "settings.changed", "runner enrolment token", map[string]any{"expires": exp.UTC().Format(time.RFC3339)}, withIP(r))
 	pg := b.page(s, t, "Enrolment token")
 	pg.Content = map[string]any{"Token": tok, "Expires": exp, "RunnerURL": b.RunnerURL, "BaseURL": b.BaseURL}
 	render(w, http.StatusOK, tokenPage, pg)
 }
 
 func (b *Board) revokeRunner(w http.ResponseWriter, r *http.Request) {
-	_, t, ok := b.form(w, r)
+	s, t, ok := b.form(w, r)
 	if !ok {
 		return
 	}
@@ -608,6 +613,7 @@ func (b *Board) revokeRunner(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	b.P.audit(r.Context(), t, s.Login, "connection.removed", "runner:"+r.PathValue("id"), nil, withIP(r))
 	http.Redirect(w, r, "/t/"+t+"/runners", http.StatusSeeOther)
 }
 
@@ -684,6 +690,7 @@ func (b *Board) queue(w http.ResponseWriter, r *http.Request) {
 	}
 	pg := b.page(s, t, "Deadline queue")
 	pg.Content = map[string]any{"Rows": rows, "Counts": counts, "Repos": repos, "AWS": conns}
+	pg.Alert = b.keyAlert(ctx, t)
 	render(w, http.StatusOK, queuePage, pg)
 }
 
@@ -860,6 +867,7 @@ func (b *Board) connectAWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.P.DB.Enqueue(r.Context(), t, "scan.cloud", c.ID+"/initial", cloudPayload{Connection: c.ID})
+	b.P.audit(r.Context(), t, s.Login, "connection.added", "aws:"+c.ID, map[string]any{"role": arn, "regions": regions}, withIP(r))
 	b.showAWS(w, s, t, c, "")
 }
 
@@ -898,7 +906,7 @@ func (b *Board) scanAWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *Board) removeAWS(w http.ResponseWriter, r *http.Request) {
-	_, t, ok := b.form(w, r)
+	s, t, ok := b.form(w, r)
 	if !ok {
 		return
 	}
@@ -906,6 +914,7 @@ func (b *Board) removeAWS(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	b.P.audit(r.Context(), t, s.Login, "connection.removed", "aws:"+r.PathValue("id"), nil, withIP(r))
 	http.Redirect(w, r, "/t/"+t+"/", http.StatusSeeOther)
 }
 

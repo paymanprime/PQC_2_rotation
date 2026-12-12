@@ -42,6 +42,14 @@ func population() Population {
 		pop.Vulns = append(pop.Vulns, Vuln{fmt.Sprintf("GO-2027-%04d", 3000+i), sev, o, o.AddDate(0, 0, FixDays[sev]/2)})
 	}
 	pop.People = []Person{{Name: "D", Start: time.Date(2027, 7, 6, 0, 0, 0, 0, time.UTC), Training: time.Date(2027, 7, 20, 0, 0, 0, 0, time.UTC)}}
+	// Twelve support sessions, each granted through the tool that records
+	// support.access in the tenant's log a few minutes before.
+	for i := 0; i < 12; i++ {
+		at := time.Date(2027, time.Month(7+i/2), 4+2*i, 14, 0, 0, 0, time.UTC)
+		tenant := fmt.Sprintf("t-%d", i%3)
+		pop.Support = append(pop.Support, SupportSession{fmt.Sprintf("sess-%02d", i), tenant, "B", at})
+		pop.SupportEvents = append(pop.SupportEvents, SupportEvent{tenant, "B", fmt.Sprintf("SUP-%d", 1000+i), at.Add(-5 * time.Minute)})
+	}
 	return pop
 }
 
@@ -69,7 +77,7 @@ func TestOperatingEffectiveness(t *testing.T) {
 		t.Fatal("seed ignored")
 	}
 
-	// Seven injected faults, each found exactly once.
+	// Eight injected faults, each found exactly once.
 	pop := population()
 	pop.PRs[40].Approvals = []Approval{{pop.PRs[40].Author, pop.PRs[40].MergedAt.Add(-time.Hour)}}
 	pop.PRs[41].Approvals[0].At = pop.PRs[41].MergedAt.Add(time.Hour)
@@ -79,11 +87,12 @@ func TestOperatingEffectiveness(t *testing.T) {
 	delete(pop.HeadDays, "2027-10-17")
 	pop.People = append(pop.People, Person{Name: "E", Start: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
 		End: time.Date(2027, 9, 30, 17, 0, 0, 0, time.UTC), AccessRemoved: time.Date(2027, 10, 3, 9, 0, 0, 0, time.UTC)})
+	pop.SupportEvents[7].Tenant = "t-other" // recorded in the wrong tenant's log: the session's own tenant has nothing
 	ex := exceptions(Operate(period, pop, "auditor-seed-2028"))
 	for _, e := range ex {
 		t.Logf("exception: %s", e)
 	}
-	want := []string{"PR#41: no approval", "PR#42: no approval", "deploy-", "restore-test 2027-Q4", "(critical): fixed after 9 days", "2027-10-17", "leaver E"}
+	want := []string{"PR#41: no approval", "PR#42: no approval", "deploy-", "restore-test 2027-Q4", "(critical): fixed after 9 days", "2027-10-17", "leaver E", "sess-07"}
 	if len(ex) != len(want) {
 		t.Fatalf("%d exceptions, want %d", len(ex), len(want))
 	}

@@ -2,6 +2,8 @@ package fakeaws
 
 import (
 	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/mldsa"
 	"crypto/rand"
@@ -25,7 +27,7 @@ import (
 // identifier on AssumeRole, the session token afterwards, and ACM's
 // default filters (RSA_2048 only; N2 hierarchies only when asked).
 func New() *Server {
-	s := &Server{Roles: map[string]string{}, Objects: map[string][]byte{}, Keys: map[string]*rsa.PrivateKey{}, ECKeys: map[string]*ecdsa.PrivateKey{}, MLDSAKeys: map[string]*mldsa.PrivateKey{}, Buckets: map[string]map[string][]byte{}, tasks: map[string]*fakeTask{}, token: map[string]string{}}
+	s := &Server{Roles: map[string]string{}, Objects: map[string][]byte{}, Keys: map[string]*rsa.PrivateKey{}, ECKeys: map[string]*ecdsa.PrivateKey{}, MLDSAKeys: map[string]*mldsa.PrivateKey{}, Buckets: map[string]map[string][]byte{}, CustomerKeys: map[string]*CustomerKey{}, tasks: map[string]*fakeTask{}, token: map[string]string{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
@@ -54,8 +56,22 @@ type Server struct {
 	// served path-style to the assumed role: /<bucket>/<key>, and
 	// /<bucket>?list-type=2 for listings.
 	Buckets map[string]map[string][]byte
-	tasks   map[string]*fakeTask
-	token   map[string]string
+	// CustomerKeys are symmetric KMS keys in customers' accounts (Stage 6),
+	// by key ARN, each with the key policy's tenant condition.
+	CustomerKeys map[string]*CustomerKey
+	tasks        map[string]*fakeTask
+	token        map[string]string
+}
+
+// CustomerKey is a customer's KMS key as its policy lets the product use
+// it: GenerateDataKey and Decrypt, only with the encryption context
+// {tenant: Tenant, purpose: …} and no other keys.
+type CustomerKey struct {
+	Tenant   string
+	Disabled bool // the customer disabled the key
+	Denied   bool // the customer removed the policy statement
+	secret   [32]byte
+	Uses     int
 }
 
 type fakeTask struct {
@@ -120,6 +136,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			der, _ := x509.MarshalPKIXPublicKey(pub)
 			json.NewEncoder(w).Encode(map[string]any{"KeyId": in.KeyID, "PublicKey": der})
+		case r.Header.Get("X-Amz-Target") == "TrentService.GenerateDataKey" || r.Header.Get("X-Amz-Target") == "TrentService.Decrypt":
+			s.customerKey(w, r.Header.Get("X-Amz-Target"), auth, body)
 		case r.Header.Get("X-Amz-Target") == "TrentService.Sign":
 			var in struct {
 				KeyID            string `json:"KeyId"`
@@ -389,4 +407,72 @@ func (s *Server) bucket(w http.ResponseWriter, r *http.Request, assumed bool) {
 	}
 	out.WriteString("</ListBucketResult>")
 	w.Write([]byte(out.String()))
+}
+
+// NewCustomerKey adds a customer's key for one tenant.
+func (s *Server) NewCustomerKey(arn, tenant string) *CustomerKey {
+	k := &CustomerKey{Tenant: tenant}
+	rand.Read(k.secret[:])
+	s.mu.Lock()
+	s.CustomerKeys[arn] = k
+	s.mu.Unlock()
+	return k
+}
+
+// customerKey answers GenerateDataKey (AES_256) and Decrypt as KMS does,
+// with the key policy's conditions: the wrapped key is bound to the key
+// and the encryption context, and Decrypt names the key.
+func (s *Server) customerKey(w http.ResponseWriter, target, auth string, body []byte) {
+	var in struct {
+		KeyID             string `json:"KeyId"`
+		KeySpec           string
+		CiphertextBlob    []byte
+		EncryptionContext map[string]string
+	}
+	json.Unmarshal(body, &in)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Calls = append(s.Calls, "kms:"+strings.TrimPrefix(target, "TrentService.")+" "+in.KeyID)
+	k, ok := s.CustomerKeys[in.KeyID]
+	fail := func(t string) { http.Error(w, `{"__type":"`+t+`","message":"fake"}`, 400) }
+	switch {
+	case !ok:
+		fail("NotFoundException")
+		return
+	case !strings.Contains(auth, "/kms/aws4_request"):
+		fail("InvalidSignatureException")
+		return
+	case k.Disabled:
+		fail("DisabledException")
+		return
+	case k.Denied || len(in.EncryptionContext) != 2 || in.EncryptionContext["tenant"] != k.Tenant || in.EncryptionContext["purpose"] == "":
+		fail("AccessDeniedException")
+		return
+	}
+	k.Uses++
+	aad := []byte(in.KeyID + "\x00" + in.EncryptionContext["tenant"] + "\x00" + in.EncryptionContext["purpose"])
+	block, _ := aes.NewCipher(k.secret[:])
+	g, _ := cipher.NewGCM(block)
+	if target == "TrentService.GenerateDataKey" {
+		if in.KeySpec != "AES_256" {
+			fail("ValidationException")
+			return
+		}
+		pt := make([]byte, 32)
+		rand.Read(pt)
+		nonce := make([]byte, g.NonceSize())
+		rand.Read(nonce)
+		json.NewEncoder(w).Encode(map[string]any{"KeyId": in.KeyID, "Plaintext": pt, "CiphertextBlob": g.Seal(nonce, nonce, pt, aad)})
+		return
+	}
+	if len(in.CiphertextBlob) < g.NonceSize() {
+		fail("InvalidCiphertextException")
+		return
+	}
+	pt, err := g.Open(nil, in.CiphertextBlob[:g.NonceSize()], in.CiphertextBlob[g.NonceSize():], aad)
+	if err != nil {
+		fail("InvalidCiphertextException")
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"KeyId": in.KeyID, "Plaintext": pt})
 }

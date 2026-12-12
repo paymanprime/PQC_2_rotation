@@ -76,6 +76,21 @@ func TestCommands(t *testing.T) {
 		t.Fatal("enforcement not on")
 	}
 	do(1, "sso", "enforce", id, "maybe")
+	// Stage 6: support access is recorded in the tenant's own audit log,
+	// with a ticket, as the company's staff (SUP-1).
+	if out := do(0, "support", "access", id, "SUP-1042", "bob", "customer", "asked", "why", "a", "scan", "stopped"); !strings.Contains(out, "support.access recorded") {
+		t.Fatalf("support: %s", out)
+	}
+	do(1, "support", "access", id, "no ticket", "bob", "x")
+	do(1, "support", "access", id, "SUP-1", "bob")
+	var line string
+	tx, _ := db.Begin()
+	tx.Exec(`SELECT set_config('app.tenant_id', $1, true)`, id)
+	tx.QueryRow(`SELECT line FROM audit_event WHERE action = 'support.access'`).Scan(&line)
+	tx.Rollback()
+	if !strings.Contains(line, `"kind":"support"`) || !strings.Contains(line, `"id":"staff:bob"`) || !strings.Contains(line, `"ticket":"SUP-1042"`) {
+		t.Fatalf("support event: %s", line)
+	}
 	delete(env, "APP_PASSWORD")
 	if out := do(1); !strings.Contains(out, "APP_PASSWORD") {
 		t.Fatalf("missing password: %s", out)

@@ -63,6 +63,27 @@ type Person struct {
 	AccessRemoved time.Time
 }
 
+// SupportSession is one access by the company's staff to a tenant's
+// data, from the company's own access logs (Stage 6).
+type SupportSession struct {
+	ID     string
+	Tenant string
+	Person string
+	At     time.Time
+}
+
+// SupportEvent is a support.access record in a tenant's audit log.
+type SupportEvent struct {
+	Tenant string
+	Person string
+	Ticket string
+	At     time.Time
+}
+
+// SupportWindow is how far a session may start from its audit record:
+// the record is written when access is granted, before the session.
+const SupportWindow = time.Hour
+
 // Population is everything exported for the period.
 type Population struct {
 	PRs      []PR
@@ -71,6 +92,9 @@ type Population struct {
 	Vulns    []Vuln
 	HeadDays map[string]bool // days (YYYY-MM-DD) with a signed evidence head
 	People   []Person
+	// Stage 6.
+	Support       []SupportSession
+	SupportEvents []SupportEvent
 }
 
 // FixDays is the vulnerability fix commitment by severity.
@@ -238,5 +262,28 @@ func Operate(p Period, pop Population, seed string) []Outcome {
 	}
 	finish(o, ids)
 	finish(o2, ids2)
+
+	// SUP-1 (Stage 6): every support session has its support.access event
+	// in that tenant's audit log, by the same person, with a ticket, made
+	// no more than SupportWindow before the session started.
+	o, ids = Outcome{Control: "SUP-1", Frequency: "per-event"}, nil
+	for _, ss := range pop.Support {
+		if !p.In(ss.At) {
+			continue
+		}
+		ids = append(ids, ss.ID)
+		found := false
+		for _, e := range pop.SupportEvents {
+			if e.Tenant == ss.Tenant && e.Person == ss.Person && e.Ticket != "" && !e.At.After(ss.At) && ss.At.Sub(e.At) <= SupportWindow {
+				found = true
+				break
+			}
+		}
+		if !found {
+			o.Exceptions = append(o.Exceptions, fmt.Sprintf("support session %s (%s, tenant %s, %s): no support.access event with a ticket",
+				ss.ID, ss.Person, ss.Tenant, ss.At.UTC().Format("2006-01-02 15:04")))
+		}
+	}
+	finish(o, ids)
 	return out
 }
