@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "KeyAdministrationStaysWithTheCustomer",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::${CUSTOMER_ACCOUNT_ID}:root" },
+      "Action": "kms:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "AutopilotMayUseThisKeyOnlyForThisTenant",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::${AUTOPILOT_ACCOUNT_ID}:role/autopilot-cloud-scanner-${ENV}" },
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": { "kms:EncryptionContext:tenant": "${TENANT_ID}" },
+        "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": ["tenant", "purpose"] }
+      }
+    }
+  ]
+}

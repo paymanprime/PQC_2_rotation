@@ -27,7 +27,12 @@ func Rank(rule string) int {
 	switch rule {
 	case "tls.groups.explicit-no-hybrid", "tls.elb.policy-no-pq", "tls.elb.policy-legacy", "ssh.kex.explicit-no-pq",
 		"go.tls.curves-no-hybrid", "go.mod.tlsmlkem-default-off", "go.godebug.tlsmlkem-off", "go.env.tlsmlkem-off",
-		"gcp.sslpolicy.pq-deferred", "gcp.sslpolicy.legacy-tls":
+		"gcp.sslpolicy.pq-deferred", "gcp.sslpolicy.legacy-tls",
+		// Stage 6: a change that adds classical public-key encryption, or
+		// commits a ciphertext made with it, fails the check.
+		"data.sops.pq-undermined", "data.sops.classical-recipients", "data.sops.file-classical", "data.sops.invalid-recipient",
+		"data.age.file-classical", "data.age.classical-recipient", "data.age.invalid-recipient",
+		"data.kms.rsa-encryption", "data.kms.ecdh", "data.kms.gcp-asymmetric-decrypt":
 		return 3
 	case "":
 		return 0

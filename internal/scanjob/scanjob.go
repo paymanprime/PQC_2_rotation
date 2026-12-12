@@ -25,6 +25,7 @@ import (
 
 	"github.com/paymanprime/rotation_pqc/internal/catalogue"
 	"github.com/paymanprime/rotation_pqc/internal/collect"
+	"github.com/paymanprime/rotation_pqc/internal/datakeys"
 	"github.com/paymanprime/rotation_pqc/internal/fetch"
 	"github.com/paymanprime/rotation_pqc/internal/gcp"
 	"github.com/paymanprime/rotation_pqc/internal/kex"
@@ -215,7 +216,75 @@ func scanDir(dir string, in Input, res *Result) error {
 	tokenKeys(dir, res)
 	pkiGraph(dir, res)
 	googleCloud(dir, res)
+	dataKeys(dir, res)
 	return nil
+}
+
+// RotateValues is said of every committed ciphertext: re-encrypting it is
+// not enough (Stage 6 report, Section 4.2).
+const RotateValues = "The values it protects must change too: the old ciphertext stays readable in the repository's history."
+
+// dataKeys adds asymmetric data-encryption keys and committed ciphertexts
+// (S6.2): SOPS, age, Sealed Secrets, JWK sets and KMS keys in Terraform.
+func dataKeys(dir string, res *Result) {
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == "vendor" || d.Name() == "testdata" || d.Name() == ".terraform" || d.Name() == "node_modules" || d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		ext := strings.ToLower(filepath.Ext(name))
+		interesting := name == ".sops.yaml" || name == ".sops.yml" || ext == ".age" || strings.Contains(strings.ToLower(name), "recipients") ||
+			ext == ".yaml" || ext == ".yml" || ext == ".json" || ext == ".tf" || ext == ".env" || ext == ".ini"
+		if !interesting {
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil || len(b) > 2<<20 {
+			return nil
+		}
+		rel, _ := filepath.Rel(dir, p)
+		rel = filepath.ToSlash(rel)
+		src := string(b)
+		var fs []datakeys.Finding
+		switch {
+		case name == ".sops.yaml" || name == ".sops.yml":
+			fs = datakeys.SOPSConfig(rel, src)
+		case ext == ".age":
+			fs = datakeys.AgeFile(rel, b)
+		case strings.Contains(strings.ToLower(name), "recipients"):
+			fs = datakeys.AgeRecipients(rel, src)
+		case ext == ".tf":
+			fs = datakeys.Terraform(rel, src)
+		default:
+			fs = append(datakeys.SOPSFile(rel, src), datakeys.SealedSecrets(rel, src)...)
+			if ext == ".json" && strings.Contains(src, `"keys"`) {
+				fs = append(fs, datakeys.JWKS(rel, src)...)
+			}
+		}
+		for _, f := range fs {
+			status, reason := f.Status, f.Reason
+			if status == "fail" {
+				// A recipient that does not decode: sops refuses it, so
+				// nothing can move until the configuration is fixed.
+				status = "blocked"
+			}
+			if f.RotatePlaintext {
+				if reason = strings.TrimSuffix(strings.TrimSpace(reason), "."); reason != "" {
+					reason += ". "
+				}
+				reason += RotateValues
+			}
+			res.Findings = append(res.Findings, Finding{FID: "d" + sum(f.File + "\x00" + f.Subject + "\x00" + f.Rule)[:8], Surface: "data", Rule: f.Rule, Client: f.Exposure,
+				File: f.File, Line: f.Line, Subject: f.Subject, Current: f.Current, Target: f.Target, Status: status, Reason: reason})
+		}
+		return nil
+	})
 }
 
 // googleCloud adds the Google Cloud signing and CA inventory (S5.5): Cloud

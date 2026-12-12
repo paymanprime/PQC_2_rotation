@@ -1,0 +1,12 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AutopilotMayWriteAuditBatchesForThisTenant",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::${AUTOPILOT_ACCOUNT_ID}:role/autopilot-cloud-scanner-${ENV}" },
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::${BUCKET}/autopilot-audit/${TENANT_ID}/*"
+    }
+  ]
+}
