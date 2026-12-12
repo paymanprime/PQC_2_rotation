@@ -290,6 +290,22 @@ open too.
 
 ## Verification
 
+On a fresh clone of this branch: `go vet ./...`, `gofmt`, and
+`go test -race -count=1 ./...` with a scratch PostgreSQL 16
+(`PGTEST_REQUIRED=1`), Python's cryptography 50, securesystemslib 1.3.1,
+jsonschema and PyYAML: 299 top-level tests and fuzz targets, 44 more than
+Stage 4; 295 pass and 4 skip (the screenshot writers, which run only with
+`BOARD_SNAPSHOT_DIR`). Statement coverage of the new packages: `seal`
+93.5%, `microvm` 93.5%, `mtc` 90.6%, `resign` 90.4%, `gcp` 90.3%,
+`civerify` 87.1%, `sso` 85.8%, `gitlab` 83.5%, `region` 78.4%. The three
+new fuzz targets ran 15 seconds each with no failure.
+`scripts/release/test_release.sh` builds, checks and runs an
+`autopilot-verify` archive; `check.py` passes Stage 5's 70 checks;
+`scripts/rollout.sh` picks each environment's backend file and refuses an
+`AWS_REGION` that is not the environment's. Terraform itself was not run
+(no Terraform binary here): the configuration was checked for references
+and formatting by script, and CI's `terraform (stage5)` job validates it.
+
 ```sh
 go vet ./...
 eval "$(scripts/pgtest.sh start)"
