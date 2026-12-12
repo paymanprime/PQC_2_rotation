@@ -1,0 +1,9 @@
+# Python packages the Go tests call (Stage 4): the evidence and token tests
+# check ML-DSA with cryptography (47 or later; this is the version the
+# tests were measured with), the RFC 8785 cross-check uses rfc8785, the
+# lab's OpenSSL 4.0 peer and server use pyOpenSSL on cryptography's own
+# OpenSSL, and the SOC 2 controls check reads Terraform with python-hcl2.
+cryptography==50.0.1
+pyOpenSSL==26.5.1
+rfc8785==0.1.4
+python-hcl2==8.2.0

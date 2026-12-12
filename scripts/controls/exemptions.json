@@ -1,0 +1,6 @@
+{
+  "NET-2": {
+    "aws_lb_listener.twin": "The policy twin in the lab account deliberately serves every load-balancer policy, legacy ones included, to measure them (Stage 2). It holds no customer data and is reachable only from the lab.",
+    "aws_lb_listener.fx": "Staging fixtures (Stage 0): a load balancer that deliberately serves a pre-hybrid policy, so the self-check's \"classical only\" verdict has a known right answer. It exists only when var.fixtures is true, which env/prod.tfvars sets false, and holds no customer data."
+  }
+}

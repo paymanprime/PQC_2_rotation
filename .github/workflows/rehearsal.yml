@@ -8,7 +8,7 @@
 # template whose rehearsal fails is withdrawn when that run is merged.
 #
 # The lab host runs the same rehearsal with -where lab on its own schedule
-# (deploy/terraform/stage3, aws_scheduler_schedule.rehearsal); those runs
+# (deploy/terraform/lab, aws_scheduler_schedule.rehearsal); those runs
 # are committed the same way.
 #
 # A pull request opened with this workflow's token does not start other

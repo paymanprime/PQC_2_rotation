@@ -32,7 +32,7 @@ inputs:
     description: Terraform state bucket of this account
     required: true
   var-files:
-    description: Space-separated tfvars files, relative to deploy/terraform/stage3
+    description: Space-separated tfvars files, relative to deploy/terraform/stage4
     required: true
   domain:
     required: true

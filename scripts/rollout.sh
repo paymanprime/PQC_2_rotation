@@ -24,7 +24,7 @@
 set -eu
 : "${STATE_BUCKET:?}" "${IMAGE:?}" "${ALERTS_IMAGE:?}" "${MIGRATE_IMAGE:?}" "${SWEEP_IMAGE:?}" "${APP_IMAGE:?}" "${SCAN_IMAGE:?}"
 [ $# -ge 1 ] || { echo "usage: $0 VARFILE..." >&2; exit 2; }
-tf() { terraform -chdir=deploy/terraform/stage3 "$@"; }
+tf() { terraform -chdir=deploy/terraform/stage4 "$@"; }
 tf init -input=false -backend-config="bucket=$STATE_BUCKET" -backend-config="key=selfcheck/terraform.tfstate"
 varfiles=""
 for f in "$@"; do varfiles="$varfiles -var-file=$f"; done
