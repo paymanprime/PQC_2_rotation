@@ -150,6 +150,7 @@ In the repository's settings:
    | repository | `RELEASE_ENABLED` | `true` once `keys/release-mldsa65.der` is committed |
    | `staging`, `production` | `PEER_HOSTS` | Stage 5, optional: the other regions' app hosts as JSON, `{"eu":"eu.app.check.example.com"}`; unset for one region |
    | repository | `EU_PRODUCTION` | Stage 5: `true` only once the EU account exists ([`eu-region.md`](../deploy/runbooks/eu-region.md)); the `eu-production` environment then holds the EU account's variables |
+   | repository | `DEDICATED_CELLS` | Stage 6: the dedicated cells as JSON, e.g. `[{"cell":"ded-bigco","region":"us-east-1"}]`; empty for none ([`dedicated-cell.md`](../deploy/runbooks/dedicated-cell.md)); each cell's environment, named for it, holds its account's variables and its own GitHub App's |
 
 3. **Actions, General:** allow GitHub Actions to create pull requests (the
    daily root store watch opens one when the store changes).

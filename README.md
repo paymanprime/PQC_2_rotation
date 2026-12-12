@@ -4,7 +4,7 @@ The Classical-Crypto Triage and Rotation Autopilot, built stage by stage
 from the plans of December 2026. This repository holds the product's code,
 its infrastructure and its delivery pipeline.
 
-**Current stage: Stage 5, after Gate 3 (versions 2.1 and 3, SOC 2 Type II).**
+**Current stage: Stage 6 (versions 3.1, 3.2 and 4: data keys, enterprise, dedicated cells).**
 Stage 1 was the certificate wedge: from 15 March 2027 Chrome stops trusting
 certificate chains that include a CA certificate with an ECDSA P-256 key,
 and Stage 1 gave design partners a command-line tool, e-mail alerts and
@@ -85,6 +85,29 @@ Stage 5 widens where the product works and who can use it:
   (`internal/gcp`); a **Firecracker microVM lab** (`internal/microvm`); and
   the **Type II operating tests** (`cmd/operating`).
 
+Stage 6 moves from connections to data, and adds what larger customers
+ask for:
+
+- **Data-encryption keys** (`internal/datakeys`): SOPS rules and files, age
+  files and recipients, Sealed Secrets, JWKs and KMS encryption keys, with
+  committed ciphertexts marked (their values must change too), a Data tab,
+  CI rules that fail a change adding classical data encryption, and step 2
+  of the SOPS move as a verified pull request.
+- **SCIM** (`internal/scim`): the customer's directory decides who signs in
+  and with which role; deactivation ends sessions and revokes tokens at
+  once.
+- **The audit log** (`internal/auditlog`): a hash chain per tenant, an API,
+  and hourly exports to the customer's bucket encrypted with HPKE
+  (MLKEM768-X25519) to the customer's key; its head is in the signed
+  evidence chain.
+- **Customer-managed keys** (`internal/cmk`): kept repository snapshots
+  sealed under the customer's own KMS key, failing closed when it is
+  withdrawn.
+- **Dedicated cells** (`deploy/terraform/stage6`, `env/ded-*`): one
+  customer's own deployment; **public MTC** verification, trust anchor IDs
+  and ACME alternates (`internal/mtc`); **SUP-1**, support access in the
+  tenant's own log.
+
 ## Layout
 
 | Path | What |
@@ -117,10 +140,12 @@ Stage 5 widens where the product works and who can use it:
 | `internal/gitlab`, `fakegl`, `sso`, `seal`, `region` | Stage 5: the GitLab connector and a fake GitLab; OpenID Connect sign-in; secrets sealed under the data keys; regions, the guard and the forwarder |
 | `internal/civerify`, `cmd/autopilot-verify`, `ci/` | Stage 5: the verifier as a CI check, the GitHub Action and the GitLab component |
 | `internal/resign`, `mtc`, `gcp`, `microvm` | Stage 5: release re-signing and the verifier matrix; Merkle Tree Certificates; Google Cloud in Terraform; the microVM lab's jobs |
-| `cmd/operating` | Stage 5: the SOC 2 Type II operating tests over an exported population |
+| `cmd/operating` | Stage 5: the SOC 2 Type II operating tests over an exported population (SUP-1 from Stage 6) |
+| `internal/datakeys`, `scim`, `auditlog`, `cmk`, `pqhpke` | Stage 6: data-encryption keys and the SOPS plan; SCIM; the tenant audit log and its exports; customer-managed keys; HPKE with MLKEM768-X25519, the cross-check for `crypto/hpke` |
+| `deploy/customer` | Stage 6: the key policy and bucket policy a customer applies |
 | `third_party/pq` | `github.com/lib/pq` v1.12.3, copied unchanged (see its README) |
-| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0` to `stage4`, `stage5` (the service now, per region), `lab` (the lab account) |
-| `deploy/lab`, `deploy/runbooks`, `deploy/helm` | The lab runner image and the monthly rehearsal; runbooks for the App's setup, key and operations; the runner's Helm chart |
+| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0` to `stage5`, `stage6` (the service now, per cell), `lab` (the lab account) |
+| `deploy/lab`, `deploy/runbooks`, `deploy/helm` | The lab runner image and the monthly rehearsal; runbooks for the App's setup, key and operations, the EU region, enterprise features and dedicated cells; the runner's Helm chart |
 | `scripts/` | Rollout, smoke test, sweep, opt-outs, releases, root store and third-party checks, scratch PostgreSQL |
 | `docs/` | Bootstrap, runbooks, deadline day, launch checklist, notes on each stage |
 
@@ -138,7 +163,7 @@ eval "$(scripts/pgtest.sh start)"      # a scratch PostgreSQL; without it, datab
 go test -race -count=1 ./...
 scripts/pgtest.sh stop
 scripts/release/test_release.sh        # needs Python cryptography >= 50
-python3 -I scripts/controls/check.py deploy/terraform/stage5   # SOC 2 controls in code, RES-1 included
+python3 -I scripts/controls/check.py deploy/terraform/stage6   # SOC 2 controls in code, RES-1 included
 ```
 
 From Stage 4 the ML-DSA lab, evidence and token tests call real peers and
@@ -213,13 +238,19 @@ can deploy an EU region after production
 Operations: [`docs/runbooks.md`](docs/runbooks.md),
 [`docs/deadline-day.md`](docs/deadline-day.md) and, for the App,
 [`deploy/runbooks/app-operations.md`](deploy/runbooks/app-operations.md).
+From Stage 6, [`deploy/runbooks/enterprise.md`](deploy/runbooks/enterprise.md)
+covers SCIM, the audit log and its exports, customer-managed keys and
+support access, and [`deploy/runbooks/dedicated-cell.md`](deploy/runbooks/dedicated-cell.md)
+brings up a dedicated cell.
 
 ## Status
 
-[`docs/stage5.md`](docs/stage5.md) records what Stage 5 built, how it was
-verified, where it departs from the Stage 5 report and the starter code, and
-what still needs a real GitLab, identity provider, second region, KVM host
-or auditor. [`docs/stage4.md`](docs/stage4.md) does the same for Stage 4,
+[`docs/stage6.md`](docs/stage6.md) records what Stage 6 built, how it was
+verified, where it departs from the Stage 6 report and the starter code, and
+what still needs a real directory, a customer's key and bucket, sops and
+age, a public MTC log or a penetration tester.
+[`docs/stage5.md`](docs/stage5.md) does the same for Stage 5,
+[`docs/stage4.md`](docs/stage4.md) for Stage 4,
 [`docs/stage3.md`](docs/stage3.md) for Stage 3,
 [`docs/stage2.md`](docs/stage2.md) for Stage 2, and
 [`docs/stage1.md`](docs/stage1.md) for Stage 1. [`docs/stage0.md`](docs/stage0.md)
