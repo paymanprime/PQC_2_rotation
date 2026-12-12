@@ -315,6 +315,8 @@ func CertSigAlg(c *x509.Certificate) string {
 		return "ML-DSA-65"
 	case "2.16.840.1.101.3.4.3.19":
 		return "ML-DSA-87"
+	case "1.3.6.1.5.5.7.6.67": // id-alg-mtcProof (Merkle Tree Certificates)
+		return "MTC"
 	}
 	return c.SignatureAlgorithm.String()
 }

@@ -125,7 +125,11 @@ type Server struct {
 	Versions       []string // X-GitHub-Api-Version of each API request ("" when absent)
 	ClientSecret   string
 	nextID         int64
-	TS             *httptest.Server
+	// Deliveries is the App's delivery log, newest first; Redelivered
+	// lists the attempt IDs the App asked to redeliver.
+	Deliveries  []map[string]any
+	Redelivered []int64
+	TS          *httptest.Server
 }
 
 func New(appID string, key *rsa.PublicKey) *Server {
@@ -441,6 +445,26 @@ func (s *Server) app(w http.ResponseWriter, r *http.Request) {
 		exp := s.Now().Add(time.Hour)
 		s.tokens[tok] = &tokenInfo{inst: id, repos: repos, perms: perms, expires: exp}
 		writeJSON(w, 201, map[string]any{"token": tok, "expires_at": exp.UTC().Format(time.RFC3339), "permissions": perms, "repositories": listed})
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == "/app/hook/deliveries" {
+		per, cursor := 100, 0
+		fmt.Sscan(r.URL.Query().Get("per_page"), &per)
+		fmt.Sscan(r.URL.Query().Get("cursor"), &cursor)
+		end := min(cursor+per, len(s.Deliveries))
+		if end < len(s.Deliveries) {
+			w.Header().Set("Link", fmt.Sprintf(`<%s/app/hook/deliveries?per_page=%d&cursor=%d>; rel="next"`, s.TS.URL, per, end))
+		}
+		page := []map[string]any{}
+		if cursor < len(s.Deliveries) {
+			page = s.Deliveries[cursor:end]
+		}
+		writeJSON(w, 200, page)
+		return
+	}
+	if n, _ := fmt.Sscanf(r.URL.Path, "/app/hook/deliveries/%d/attempts", &id); n == 1 && r.Method == "POST" {
+		s.Redelivered = append(s.Redelivered, id)
+		writeJSON(w, 202, map[string]any{})
 		return
 	}
 	fail(w, 404, "Not Found")

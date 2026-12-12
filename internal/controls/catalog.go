@@ -32,4 +32,6 @@ var Catalogue = []Control{
 	{"VEN-1", []string{"CC9.2"}, "Vendors", "Sub-processor list including model providers and their data terms", "Product lead", "Vendor register", false},
 	{"PEO-1", []string{"CC1.4"}, "People", "Background checks, security training, acceptable-use policy", "Product lead", "HR records", false},
 	{"EVD-1", []string{"CC7.2"}, "Evidence integrity", "Customer evidence is hash-chained in the database and its heads signed daily (P-384 and ML-DSA-65)", "A", "evidence_head table; verify.py", false},
+	{"ACC-2", []string{"CC6.2", "CC6.3"}, "Access", "A leaver's access is removed within one day of leaving (Stage 5: first hires)", "B", "Identity provider and AWS IAM Identity Center logs", false},
+	{"RES-1", []string{"C1.1"}, "Data residency", "A tenant's data stays in its region: one deployment per region, no region written into the code, region fixed at tenant creation", "B", "check.py; tenant_region_fixed trigger", true},
 }

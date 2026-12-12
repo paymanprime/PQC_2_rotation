@@ -26,6 +26,7 @@ import (
 	"github.com/paymanprime/rotation_pqc/internal/catalogue"
 	"github.com/paymanprime/rotation_pqc/internal/collect"
 	"github.com/paymanprime/rotation_pqc/internal/fetch"
+	"github.com/paymanprime/rotation_pqc/internal/gcp"
 	"github.com/paymanprime/rotation_pqc/internal/kex"
 	"github.com/paymanprime/rotation_pqc/internal/pki"
 	"github.com/paymanprime/rotation_pqc/internal/queue"
@@ -213,7 +214,39 @@ func scanDir(dir string, in Input, res *Result) error {
 	keyExchange(dir, in, res)
 	tokenKeys(dir, res)
 	pkiGraph(dir, res)
+	googleCloud(dir, res)
 	return nil
+}
+
+// googleCloud adds the Google Cloud signing and CA inventory (S5.5): Cloud
+// KMS signing keys, CA Service authorities and Certificate Manager issuance
+// configurations declared in Terraform. The SSL policies are key-exchange
+// findings (kex.GCPSSLPolicy), with a template.
+func googleCloud(dir string, res *Result) {
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == "vendor" || d.Name() == "testdata" || d.Name() == ".terraform" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".tf") {
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil || len(b) > 2<<20 {
+			return nil
+		}
+		rel, _ := filepath.Rel(dir, p)
+		for _, f := range gcp.Terraform(filepath.ToSlash(rel), string(b)) {
+			res.Findings = append(res.Findings, Finding{FID: "g" + sum(f.File + "\x00" + f.Subject)[:8], Surface: "sign", Rule: f.Rule, Client: "gcp-terraform",
+				File: f.File, Line: f.Line, Subject: f.Subject, Current: f.Current, Target: f.Target, Status: f.Status, Reason: f.Reason})
+		}
+		return nil
+	})
 }
 
 // pkiGraph collects the internal PKI the repository describes (S4.1). A CA
@@ -342,9 +375,19 @@ func keyExchange(dir string, in Input, res *Result) {
 	var all []kex.Finding
 	editors := map[string]edit{"nginx": kex.NginxEdit, "elb-terraform": kex.ELBTerraformEdit, "sshd": kex.SSHDEdit,
 		"go-mod": kex.GoModuleEdit, "go-source": kex.GoSourceEdit, "go-godebug": kex.GoSourceEdit, "go-env": kex.GoEnvEdit,
-		"haproxy": kex.ListEdit, "apache": kex.ListEdit}
+		"haproxy": kex.ListEdit, "apache": kex.ListEdit, "gcp-terraform": kex.GCPSSLPolicyEdit}
 	collectAll := func(root string) []kex.Finding {
 		var fs []kex.Finding
+		// The google provider's version decides whether ENABLED can be written.
+		googleProvider := ""
+		filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".tf") && googleProvider == "" {
+				if b, err := os.ReadFile(p); err == nil && len(b) < 2<<20 {
+					googleProvider = kex.GCPProviderConstraint(string(b))
+				}
+			}
+			return nil
+		})
 		n, problems, _ := kex.Nginx(root, in.OpenSSL)
 		fs = append(fs, n...)
 		if root == dir {
@@ -371,6 +414,7 @@ func keyExchange(dir string, in Input, res *Result) {
 			switch name := d.Name(); {
 			case strings.HasSuffix(name, ".tf"):
 				fs = append(fs, kex.ELBTerraform(rel, src)...)
+				fs = append(fs, kex.GCPSSLPolicy(rel, src, googleProvider)...)
 			case (strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") || strings.HasSuffix(name, ".json")) && strings.Contains(src, "AWS::ElasticLoadBalancingV2::Listener"):
 				fs = append(fs, kex.ELBCloudFormation(rel, src)...)
 			case name == "go.mod":

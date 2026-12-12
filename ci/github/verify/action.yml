@@ -1,0 +1,71 @@
+# Rotation Autopilot verification as a check in the customer's own CI.
+# Use in a pull_request workflow:
+#   - uses: actions/checkout@<full commit SHA>
+#   - uses: paymanprime/rotation_pqc/ci/github/verify@<full commit SHA>
+#     with: { version: v0.4.0, sha256: <checksum of autopilot-verify_v0.4.0_linux_amd64.tar.gz from SHA256SUMS> }
+# Check SHA256SUMS itself first (its ML-DSA-65 signature and Sigstore
+# bundle, as the release notes describe), then copy the line from it.
+# Inputs reach the scripts only through environment variables, never by
+# expression expansion inside a script, so a crafted value cannot inject shell.
+name: Rotation Autopilot verification
+description: Fails the pull request if a cryptographic setting got weaker, lost post-quantum protection or stopped parsing.
+inputs:
+  version:
+    description: Release of autopilot-verify to run
+    required: true
+  sha256:
+    description: SHA-256 of the release archive, from the release notes
+    required: true
+  fail-on-warn:
+    description: Also fail when a weakly configured setting is introduced
+    default: "false"
+  upload-sarif:
+    description: Upload the SARIF log to code scanning
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Check out the base commit beside the change
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        set -euo pipefail
+        test -n "$BASE_SHA" || { echo "run this action on pull_request events"; exit 2; }
+        git fetch --no-tags --depth=1 origin "$BASE_SHA"
+        git worktree add --detach "$RUNNER_TEMP/autopilot-base" "$BASE_SHA"
+    - name: Download and check autopilot-verify
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        case "$VERSION" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "bad version"; exit 2;; esac
+        f="autopilot-verify_${VERSION}_linux_amd64.tar.gz"
+        case "$SHA256" in *[!0-9a-f]*|"") echo "bad sha256"; exit 2;; esac
+        [ "${#SHA256}" -eq 64 ] || { echo "bad sha256"; exit 2; }
+        curl -fsSL --proto '=https' -o "$RUNNER_TEMP/$f" "https://github.com/paymanprime/rotation_pqc/releases/download/${VERSION}/${f}"
+        echo "${SHA256}  $RUNNER_TEMP/$f" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" autopilot-verify
+    - name: Judge the change
+      shell: bash
+      env:
+        FAIL_ON_WARN: ${{ inputs.fail-on-warn }}
+      run: |
+        set -uo pipefail
+        flags=()
+        [ "$FAIL_ON_WARN" = "true" ] && flags+=(-fail-on-warn)
+        "$RUNNER_TEMP/autopilot-verify" -base "$RUNNER_TEMP/autopilot-base" -head . \
+          -sarif "$RUNNER_TEMP/autopilot.sarif" -summary "$RUNNER_TEMP/autopilot.md" "${flags[@]}"
+        code=$?
+        cat "$RUNNER_TEMP/autopilot.md" >> "$GITHUB_STEP_SUMMARY"
+        echo "sarif=$RUNNER_TEMP/autopilot.sarif" >> "$GITHUB_OUTPUT"
+        exit $code
+      id: judge
+    - name: Upload to code scanning
+      if: always() && inputs.upload-sarif == 'true'
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        sarif_file: ${{ steps.judge.outputs.sarif }}
+        category: autopilot-verify

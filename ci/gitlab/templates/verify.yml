@@ -1,0 +1,46 @@
+# Rotation Autopilot verification as a GitLab CI/CD component.
+#   include:
+#     - component: $CI_SERVER_FQDN/<your mirror of this project>/verify@1.0.0
+#       inputs: { version: v0.4.0, sha256: <checksum of autopilot-verify_v0.4.0_linux_amd64.tar.gz from SHA256SUMS> }
+# A CI/CD component lives in a GitLab project: mirror this directory (the
+# templates/ folder at the project root) into one on your instance, or
+# include the file directly. The binary comes from the GitHub release.
+# The Code Quality report appears in the merge request widget on every tier.
+spec:
+  inputs:
+    stage:
+      default: test
+    version:
+      description: Release of autopilot-verify to run
+    sha256:
+      description: SHA-256 of the release archive
+    fail_on_warn:
+      type: boolean
+      default: false
+---
+autopilot-verify:
+  stage: $[[ inputs.stage ]]
+  image: alpine:3.21 # pin by digest in the published component
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    AUTOPILOT_VERSION: $[[ inputs.version ]]
+    AUTOPILOT_SHA256: $[[ inputs.sha256 ]]
+    AUTOPILOT_FAIL_ON_WARN: "$[[ inputs.fail_on_warn ]]"
+    GIT_DEPTH: "0"
+  script:
+    - case "$AUTOPILOT_VERSION" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "bad version"; exit 2;; esac
+    - case "$AUTOPILOT_SHA256" in *[!0-9a-f]*|"") echo "bad sha256"; exit 2;; esac
+    - apk add --no-cache git curl
+    - git fetch --no-tags origin "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+    - git worktree add --detach /tmp/autopilot-base "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+    - f="autopilot-verify_${AUTOPILOT_VERSION}_linux_amd64.tar.gz"
+    - curl -fsSL --proto '=https' -o "/tmp/$f" "https://github.com/paymanprime/rotation_pqc/releases/download/${AUTOPILOT_VERSION}/${f}"
+    - echo "${AUTOPILOT_SHA256}  /tmp/$f" | sha256sum -c -
+    - tar -xzf "/tmp/$f" -C /tmp autopilot-verify
+    - flags=""; if [ "$AUTOPILOT_FAIL_ON_WARN" = "true" ]; then flags="-fail-on-warn"; fi
+    - /tmp/autopilot-verify -base /tmp/autopilot-base -head . -codequality gl-code-quality-report.json $flags
+  artifacts:
+    when: always
+    reports:
+      codequality: gl-code-quality-report.json
