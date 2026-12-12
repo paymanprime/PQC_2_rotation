@@ -144,11 +144,18 @@ type changeBlob struct {
 	Finding  scanjob.Finding
 }
 
-// recordScan stores a scan's findings and planned changes. A GitLab
-// project's finding identifiers carry the project's ID, so two projects
-// with the same file stay two findings, and the branch names it.
+// repoFID is a GitHub repository's finding identifier as stored: the
+// collector's identifier names the file and what is in it, not the
+// repository, so it carries the repository's ID, and two repositories with
+// the same file stay two findings.
+func repoFID(repo int64, fid string) string { return fmt.Sprintf("r%d-%s", repo, fid) }
+
+// recordScan stores a scan's findings and planned changes. A finding's
+// identifier carries its repository's or GitLab project's ID, so two
+// repositories with the same file stay two findings, and the branch names
+// it.
 func (p *Platform) recordScan(ctx context.Context, tenant string, sp scanPayload, ref string, res scanjob.Result) error {
-	source, fidOf := "repo", func(fid string) string { return fid }
+	source, fidOf := "repo", func(fid string) string { return repoFID(sp.RepoID, fid) }
 	repoName := sp.Owner + "/" + sp.Repo
 	if sp.Source == "gitlab" {
 		source, fidOf = "gitlab", func(fid string) string { return fmt.Sprintf("p%d-%s", sp.RepoID, fid) }

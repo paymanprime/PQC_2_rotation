@@ -778,3 +778,38 @@ func dataRepo(t *testing.T) map[string]string {
 		"README.md":       "secrets\n",
 	}
 }
+
+// TestSameFileInTwoRepositories: two repositories of one installation with
+// the same files keep two sets of findings, each with its own repository
+// and branch. Before the final check a GitHub finding's identifier named
+// only the file and what is in it, so the second repository's scan
+// overwrote the first's findings.
+func TestSameFileInTwoRepositories(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	fs := files(t, "../collect/testdata/repo", "")
+	e.gh.AddRepo(7, "acme", "infra-copy", fs)
+	e.hook("installation", "d-two", map[string]any{"action": "created", "installation": map[string]any{"id": 7, "account": map[string]any{"id": 70, "login": "acme"}},
+		"repositories": []map[string]any{{"id": 70, "name": "infra", "full_name": "acme/infra"}, {"id": 71, "name": "infra-copy", "full_name": "acme/infra-copy"}}})
+	e.drain()
+	ta, _ := e.db.InstallationTenant(ctx, 7)
+	open, _ := e.db.OpenFindings(ctx, ta)
+	byRepo := map[int64]int{}
+	fids := map[string]bool{}
+	for _, f := range open {
+		byRepo[f.RepoID]++
+		if fids[f.FID] {
+			t.Fatalf("finding identifier %s twice", f.FID)
+		}
+		fids[f.FID] = true
+		if !strings.HasPrefix(f.FID, fmt.Sprintf("r%d-", f.RepoID)) {
+			t.Fatalf("finding %s does not name its repository %d", f.FID, f.RepoID)
+		}
+	}
+	// infra holds the collector fixture and nginx; infra-copy the fixture alone.
+	if byRepo[71] == 0 || byRepo[70] < byRepo[71] {
+		t.Fatalf("findings by repository: %v", byRepo)
+	}
+	changes, _ := e.db.ChangeSummaries(ctx, ta)
+	t.Logf("findings by repository: %v; %d changes planned", byRepo, len(changes))
+}

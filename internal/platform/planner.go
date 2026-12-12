@@ -184,7 +184,7 @@ func (p *Platform) plannerPlan(ctx context.Context, j *store.Job) error {
 	}
 	var sf *scanjob.Finding
 	for i := range before.Findings {
-		if before.Findings[i].FID == f.FID {
+		if repoFID(repo.ID, before.Findings[i].FID) == f.FID {
 			sf = &before.Findings[i]
 		}
 	}

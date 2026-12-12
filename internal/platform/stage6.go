@@ -442,7 +442,7 @@ func (p *Platform) planSOPS(ctx context.Context, j *store.Job) error {
 	known := map[string]bool{}
 	for i := range before.Findings {
 		known[before.Findings[i].FID] = true
-		if before.Findings[i].FID == f.FID {
+		if repoFID(repo.ID, before.Findings[i].FID) == f.FID {
 			sf = &before.Findings[i]
 		}
 	}
@@ -465,7 +465,7 @@ func (p *Platform) planSOPS(ctx context.Context, j *store.Job) error {
 	}
 	gone, fresh := true, []string{}
 	for _, g := range after.Findings {
-		if g.FID == f.FID {
+		if repoFID(repo.ID, g.FID) == f.FID {
 			gone = false
 		}
 		if g.Surface == "data" && !known[g.FID] {

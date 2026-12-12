@@ -324,6 +324,47 @@ that leaves a classical recipient in the rule).
   description for year two.
 - **Retention** of audit events (the contract's period) and a streaming
   endpoint for systems that pull.
-- **Known limitation carried from Stage 2**: a GitHub finding's identifier
-  does not name its repository, so two repositories with the same file at
-  the same path share one finding.
+
+## Final check before deployment
+
+Run on 11 December 2026 over all seven stages (branch `pre-deploy`). On a
+fresh clone: `gofmt`, `go vet`, the race suite with PostgreSQL (68
+packages), the Python tests, the controls check (74 of 74), the release
+test, `newest-stage.sh`, `third-party.sh verify` against upstream, and
+every Terraform and environment file parsed. The built `migrate` applied
+migrations 001 to 008 to an empty database, set the application role,
+created a tenant and recorded a support access; the built `app web` then
+passed `smoke-app.sh`. All 74 routes were listed: every page behind a
+session, every change behind a member's form with its CSRF token, and the
+rest public by design with their own checks (webhooks, SCIM and the audit
+API's bearer tokens, the signed directory, the sign-in callbacks).
+
+Found and fixed:
+
+- **Two repositories with the same file shared one finding** (the Stage 2
+  limitation): the second repository's scan overwrote the first's. A
+  GitHub finding's identifier now carries its repository's ID
+  (`r<repo>-…`), as GitLab's carries the project's; branches follow.
+  Fixed before any data exists, so nothing needs migrating
+  (`TestSameFileInTwoRepositories`).
+- **The EU and dedicated cells could not be set up**: the organisation's
+  guardrail allowed only `us-east-1`, `bootstrap` knew only prod, staging
+  and lab (so no deploy role trusted `eu-production` or a cell's
+  environment, and the state bucket could not be in the EU), and the
+  registry let only staging pull. Fixed in `org`, `bootstrap` and
+  `images`.
+- **Operator scripts read Stage 1's outputs** (`sweep.sh`, `optout.sh`);
+  they read `stage6`'s, and `newest-stage.sh` now checks every script.
+- The App smoke test checks that SCIM and the audit API refuse a request
+  without a valid token; docs, runbooks and Dependabot point at `stage6`;
+  `app-setup.md` names the optional Administration permission.
+
+Found and not fixed: in `eu-central-1` the scan sandbox, which has no
+route out, cannot pull its image from the registry in `us-east-1`. The EU
+needs the registry replicated first (`deploy/runbooks/eu-region.md`).
+Production and staging in `us-east-1`, and dedicated cells there, are not
+affected.
+
+Not run here, so first run in CI or AWS: `terraform fmt` and `validate`
+(no Terraform binary), `govulncheck` and the image builds (no network to
+their sources), `helm lint`, and anything against AWS or GitHub.
