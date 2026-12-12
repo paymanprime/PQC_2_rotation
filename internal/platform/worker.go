@@ -77,6 +77,16 @@ func (p *Platform) dispatch(ctx context.Context, j *store.Job) (err error) {
 		err = p.pkiStep(ctx, j)
 	case "planner.plan":
 		err = p.plannerPlan(ctx, j)
+	case "gitlab.connect":
+		err = p.gitlabConnect(ctx, j)
+	case "gitlab.scan":
+		err = p.gitlabScan(ctx, j)
+	case "mr.open":
+		err = p.openPR(ctx, j)
+	case "resign.matrix":
+		err = p.resignMatrix(ctx, j)
+	case "region.redeliver":
+		err = p.regionJob(ctx, j)
 	default:
 		err = fmt.Errorf("no handler for %s", j.Kind)
 	}
@@ -115,28 +125,57 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 	if err := p.savePKI(ctx, j.Tenant, sp, ref, res.PKI); err != nil {
 		return err
 	}
+	return p.recordScan(ctx, j.Tenant, sp, ref, res)
+}
+
+// changeBlob is what a planned change keeps beside its database row: the
+// files in full, for opening the pull or merge request later.
+type changeBlob struct {
+	Repo     scanPayload
+	Files    []scanjob.File
+	Commands []string
+	Notes    []string
+	Finding  scanjob.Finding
+}
+
+// recordScan stores a scan's findings and planned changes. A GitLab
+// project's finding identifiers carry the project's ID, so two projects
+// with the same file stay two findings, and the branch names it.
+func (p *Platform) recordScan(ctx context.Context, tenant string, sp scanPayload, ref string, res scanjob.Result) error {
+	source, fidOf := "repo", func(fid string) string { return fid }
+	repoName := sp.Owner + "/" + sp.Repo
+	if sp.Source == "gitlab" {
+		source, fidOf = "gitlab", func(fid string) string { return fmt.Sprintf("p%d-%s", sp.RepoID, fid) }
+		repoName = sp.Repo
+	}
 	var fs []store.Finding
 	byFID := map[string]scanjob.Finding{}
 	for _, f := range res.Findings {
 		byFID[f.FID] = f
-		loc, _ := json.Marshal(map[string]any{"repo": sp.Owner + "/" + sp.Repo, "file": f.File, "line": f.Line, "subject": f.Subject})
+		l := map[string]any{"repo": repoName, "file": f.File, "line": f.Line, "subject": f.Subject}
+		if sp.Web != "" {
+			l["web"] = sp.Web
+		}
+		loc, _ := json.Marshal(l)
 		det, _ := json.Marshal(map[string]string{"reason": f.Reason, "check": f.Check})
-		fs = append(fs, store.Finding{FID: f.FID, Surface: f.Surface, Rule: orDash(f.Rule), Client: f.Client, Location: loc,
+		fs = append(fs, store.Finding{FID: fidOf(f.FID), Surface: f.Surface, Rule: orDash(f.Rule), Client: f.Client, Location: loc,
 			Current: f.Current, Target: f.Target, Status: f.Status, Due: f.Due, Detail: det})
 	}
-	if err := p.DB.SaveScan(ctx, j.Tenant, sp.RepoID, ref, fs, p.now()); err != nil {
+	if err := p.DB.SaveScanFrom(ctx, tenant, source, sp.RepoID, ref, fs, p.now()); err != nil {
 		return err
 	}
-	queue, err := p.DB.Queue(ctx, j.Tenant)
+	queue, err := p.DB.Queue(ctx, tenant)
 	if err != nil {
 		return err
 	}
 	ids := map[string]string{}
 	for _, f := range queue {
-		ids[f.FID] = f.ID
+		if f.Source == source {
+			ids[f.FID] = f.ID
+		}
 	}
 	for _, c := range res.Changes {
-		fid, ok := ids[c.FID]
+		fid, ok := ids[fidOf(c.FID)]
 		if !ok {
 			continue
 		}
@@ -166,19 +205,13 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 			diff.WriteString(f.Diff)
 		}
 		files, _ := json.Marshal(metas)
-		id, err := p.DB.SaveChange(ctx, j.Tenant, store.Change{FindingID: fid, Template: c.Template, Branch: "autopilot/" + c.FID,
+		id, err := p.DB.SaveChange(ctx, tenant, store.Change{FindingID: fid, Template: c.Template, Branch: "autopilot/" + fidOf(c.FID),
 			Status: status, Results: results, Diff: diff.String(), Files: files, Server: c.Server, LabRun: cited})
 		if err != nil {
 			return err
 		}
-		body, _ := json.Marshal(struct {
-			Repo     scanPayload
-			Files    []scanjob.File
-			Commands []string
-			Notes    []string
-			Finding  scanjob.Finding
-		}{sp, c.Files, c.Commands, c.Notes, byFID[c.FID]})
-		if err := p.Blobs.Put(ctx, j.Tenant+"/"+id, body); err != nil {
+		body, _ := json.Marshal(changeBlob{sp, c.Files, c.Commands, c.Notes, byFID[c.FID]})
+		if err := p.Blobs.Put(ctx, tenant+"/"+id, body); err != nil {
 			return err
 		}
 	}
@@ -291,7 +324,11 @@ func (p *Platform) RequestPR(ctx context.Context, tenant, change string) error {
 	if strings.HasPrefix(c.Template, "kex/") && c.LabRun == "" {
 		return fmt.Errorf("no lab run stands behind %s on %s", c.Template, c.Server)
 	}
-	_, err = p.DB.Enqueue(ctx, tenant, "pr.open", change, map[string]string{"change": change})
+	kind := "pr.open"
+	if f, err := p.DB.FindingByID(ctx, tenant, c.FindingID); err == nil && f.Source == "gitlab" {
+		kind = "mr.open"
+	}
+	_, err = p.DB.Enqueue(ctx, tenant, kind, change, map[string]string{"change": change})
 	return err
 }
 
@@ -309,15 +346,12 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	if err != nil {
 		return err
 	}
-	var b struct {
-		Repo     scanPayload
-		Files    []scanjob.File
-		Commands []string
-		Notes    []string
-		Finding  scanjob.Finding
-	}
+	var b changeBlob
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return err
+	}
+	if b.Repo.Source == "gitlab" {
+		return p.openMR(ctx, j.Tenant, c, b)
 	}
 	if ok, err := p.DB.InstallationUsable(ctx, j.Tenant, b.Repo.Installation); err != nil || !ok {
 		return err
@@ -334,6 +368,23 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	for _, f := range b.Files {
 		req.Files = append(req.Files, ghapp.FileChange{Path: f.Path, BeforeSHA256: f.BeforeSHA256, After: f.After})
 	}
+	req.Check = checkRun(c)
+	o, err := ghapp.OpenChange(ctx, p.Broker.Client(ghapp.ChangeScope(b.Repo.Installation, b.Repo.Repo)), req)
+	switch {
+	case errors.Is(err, ghapp.ErrStale):
+		// Not retryable: the next scan plans the change again from the new files.
+		return p.DB.ChangeStatus(ctx, j.Tenant, c.ID, "stale")
+	case errors.Is(err, ghapp.ErrHuman), errors.Is(err, ghapp.ErrWorkflow):
+		return p.DB.ChangeStatus(ctx, j.Tenant, c.ID, "blocked")
+	case err != nil:
+		return err
+	}
+	return p.DB.ChangeOpened(ctx, j.Tenant, c.ID, o.CommitSHA, o.PR)
+}
+
+// checkRun is the verification result posted with a change: a GitHub
+// check run, or (its title and conclusion) a GitLab commit status.
+func checkRun(c store.Change) *ghapp.CheckRun {
 	var results []verify.Result
 	json.Unmarshal(c.Results, &results)
 	check := &ghapp.CheckRun{Name: "Rotation Autopilot verification", Conclusion: "success", Title: "Offline checks pass"}
@@ -358,18 +409,7 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 		lines = append(lines, fmt.Sprintf("- %s %s: %s", mark, r.Property, r.Detail))
 	}
 	check.Summary = strings.Join(lines, "\n")
-	req.Check = check
-	o, err := ghapp.OpenChange(ctx, p.Broker.Client(ghapp.ChangeScope(b.Repo.Installation, b.Repo.Repo)), req)
-	switch {
-	case errors.Is(err, ghapp.ErrStale):
-		// Not retryable: the next scan plans the change again from the new files.
-		return p.DB.ChangeStatus(ctx, j.Tenant, c.ID, "stale")
-	case errors.Is(err, ghapp.ErrHuman), errors.Is(err, ghapp.ErrWorkflow):
-		return p.DB.ChangeStatus(ctx, j.Tenant, c.ID, "blocked")
-	case err != nil:
-		return err
-	}
-	return p.DB.ChangeOpened(ctx, j.Tenant, c.ID, o.CommitSHA, o.PR)
+	return check
 }
 
 // AgentLabel marks a change written by the planner, in the pull request's

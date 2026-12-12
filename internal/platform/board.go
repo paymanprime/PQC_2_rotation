@@ -40,6 +40,9 @@ type Board struct {
 	// RunnerURL is the runner endpoint (https://runner.example.com),
 	// shown in the instructions for installing a runner.
 	RunnerURL string
+	// SSOHTTP reaches customers' identity providers; nil means GuardedHTTP.
+	SSOHTTP *http.Client
+	sso     ssoCache
 }
 
 type session struct {
@@ -49,6 +52,22 @@ type session struct {
 	Names   []string `json:"n"`
 	CSRF    string   `json:"c"`
 	Exp     int64    `json:"e"`
+	// Stage 5: a sign-in through the tenant's identity provider names one
+	// tenant, the person's role in it, and who they are at the provider.
+	Via   string   `json:"v,omitempty"` // "sso"; empty for GitHub
+	Roles []string `json:"r,omitempty"` // per tenant, "viewer" or "member"; GitHub sign-ins are members
+	Iss   string   `json:"i,omitempty"`
+	Sub   string   `json:"s,omitempty"`
+}
+
+// role is the session's role in a tenant.
+func (s session) role(t string) string {
+	for i, id := range s.Tenants {
+		if id == t && i < len(s.Roles) && s.Roles[i] != "" {
+			return s.Roles[i]
+		}
+	}
+	return "member"
 }
 
 func (b *Board) now() time.Time {
@@ -115,7 +134,7 @@ func headers(h http.Handler) http.Handler {
 
 func (b *Board) Routes(webhookSecrets [][]byte) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("POST /github/webhook", b.P.Receiver(webhookSecrets))
+	mux.Handle("POST /github/webhook", b.P.Forwarder(b.P.Receiver(webhookSecrets)))
 	mux.HandleFunc("GET /{$}", b.home)
 	mux.HandleFunc("GET /login", b.login)
 	mux.HandleFunc("GET /callback", b.callback)
@@ -135,8 +154,9 @@ func (b *Board) Routes(webhookSecrets [][]byte) http.Handler {
 	mux.HandleFunc("GET /runner-ca.pem", b.runnerCA)
 	b.stage4Routes(mux)
 	b.rolloutRoutes(mux)
+	b.stage5Routes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
-	return headers(mux)
+	return headers(b.regionGuard(mux))
 }
 
 func (b *Board) home(w http.ResponseWriter, r *http.Request) {
@@ -184,9 +204,16 @@ func (b *Board) callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not read your GitHub identity", http.StatusBadGateway)
 		return
 	}
+	if b.pendingSetup(w, r, id.UserID, id.Installations) {
+		return // a new installation's region is asked for first
+	}
 	ts, err := b.P.DB.TenantsForUser(ctx, id.UserID, id.Login, id.Installations)
 	if err != nil {
 		http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if host, ok := b.otherRegion(r, id.Installations); ok && len(ts) == 0 {
+		http.Redirect(w, r, host+"/login", http.StatusFound)
 		return
 	}
 	if len(ts) == 0 {
@@ -216,6 +243,35 @@ func (b *Board) tenant(w http.ResponseWriter, r *http.Request) (session, string,
 		http.NotFound(w, r)
 		return s, "", false
 	}
+	if s.Via == "sso" {
+		// The role is read as it is now, so a grant or a demotion applies
+		// to open sessions at once; a person the provider no longer
+		// vouches for (the provider was replaced) signs in again.
+		role, err := b.P.DB.SSORole(r.Context(), t, s.Iss, s.Sub)
+		if errors.Is(err, store.ErrNotFound) {
+			http.Redirect(w, r, "/sso/"+t+"/login", http.StatusFound)
+			return s, "", false
+		}
+		if err != nil {
+			http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+			return s, "", false
+		}
+		s.Roles = []string{role}
+	} else {
+		// A tenant that enforces single sign-on is not opened by a GitHub
+		// session, including one issued before enforcement was turned on.
+		on, err := b.P.DB.SSOEnforced(r.Context(), t)
+		if err != nil {
+			http.Error(w, "storage unavailable", http.StatusServiceUnavailable)
+			return s, "", false
+		}
+		if on {
+			pg := b.page(s, t, "Sign in through your identity provider")
+			pg.Content = template.HTML(`This organisation signs in through its identity provider. <a href="/sso/` + template.HTMLEscapeString(t) + `/login">Sign in there</a>.`)
+			render(w, http.StatusForbidden, errorPage, pg)
+			return s, "", false
+		}
+	}
 	return s, t, true
 }
 
@@ -233,6 +289,9 @@ type page struct {
 
 func (b *Board) page(s session, t, title string) page {
 	pg := page{Title: title, Login: s.Login, Tenant: t, CSRF: s.CSRF}
+	if t != "" && s.role(t) == "viewer" {
+		pg.Login += " (viewer)"
+	}
 	for i, id := range s.Tenants {
 		if id == t {
 			pg.Name = s.Names[i]
@@ -266,6 +325,18 @@ func human(d time.Duration) string {
 }
 
 var funcs = template.FuncMap{
+	"host": func(u string) string {
+		if p, err := url.Parse(u); err == nil {
+			return p.Host
+		}
+		return u
+	},
+	"short": func(sha string) string {
+		if len(sha) > 12 {
+			return sha[:12]
+		}
+		return sha
+	},
 	"sentence": sentence,
 	"human":    human,
 	"date": func(t *time.Time) string {
@@ -278,11 +349,11 @@ var funcs = template.FuncMap{
 		switch status {
 		case "renewal-will-fail", "failed", "blocked", "stale", "gave-up", "weak", "rolled-back", "rollback", "replace-now", "stopped":
 			return "bad"
-		case "affected", "assisted", "unverified", "unknown", "quantum-vulnerable", "waiting", "insufficient", "replace", "soak", "marking":
+		case "affected", "assisted", "unverified", "unknown", "quantum-vulnerable", "waiting", "insufficient", "replace", "soak", "marking", "pending":
 			return "warn"
 		case "change", "verified", "open", "watching", "running", "promote":
 			return "go"
-		case "merged", "compliant", "pass", "closed", "done", "keep":
+		case "merged", "compliant", "pass", "closed", "done", "keep", "connected":
 			return "done"
 		}
 		return "plain"
@@ -326,7 +397,7 @@ label{display:block;font-weight:600;margin:.4rem 0 .25rem}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1rem;margin:0}dt{color:var(--muted)}dd{margin:0}
 </style>
 <header><div class="bar"><span class="brand">Rotation Autopilot{{with .Name}}<small>{{.}}</small>{{end}}</span>
-{{with .Tenant}}<a class="small" href="/t/{{.}}/">Queue</a><a class="small" href="/t/{{.}}/rollouts">Rollouts</a><a class="small" href="/t/{{.}}/pki">PKI</a><a class="small" href="/t/{{.}}/evidence">Evidence</a><a class="small" href="/t/{{.}}/runners">Runners</a>{{end}}
+{{with .Tenant}}<a class="small" href="/t/{{.}}/">Queue</a><a class="small" href="/t/{{.}}/rollouts">Rollouts</a><a class="small" href="/t/{{.}}/pki">PKI</a><a class="small" href="/t/{{.}}/evidence">Evidence</a><a class="small" href="/t/{{.}}/runners">Runners</a><a class="small" href="/t/{{.}}/gitlab">GitLab</a><a class="small" href="/t/{{.}}/releases">Releases</a><a class="small" href="/t/{{.}}/access">Access</a>{{end}}
 {{range .Others}}<a class="small" href="/t/{{.ID}}/">Switch to {{.Name}}</a>{{end}}
 {{if .Login}}<span class="who">Signed in as {{.Login}}</span>
 <form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet">Sign out</button></form>{{end}}
@@ -385,9 +456,9 @@ and every later scan of it uses it.</p></form></div>{{end}}
 {{if $.Content.Fact}}If the version is not the one the server runs, answer the question above.{{end}}</div>{{end}}
 <div class="card"><dl><dt>Template</dt><dd><code>{{.Template}}</code></dd>{{with .Server}}<dt>Server</dt><dd><code>{{.}}</code></dd>{{end}}
 {{with $.Content.Lab}}<dt>Lab run</dt><dd><code>{{.ID}}</code>: {{len .Peers}} peers, {{.Where}}, {{.Finished.UTC.Format "2 Jan 2006"}}, {{if .Pass}}<span class="ok">all properties hold</span>{{else if .Verifies}}<span class="ok">the required properties hold</span>{{else}}<span class="no">a property fails</span>{{end}}</dd>{{end}}
-{{if .PR}}<dt>Pull request</dt><dd><a href="{{$.Content.PRURL}}">#{{.PR}}</a></dd>{{end}}</dl>
+{{if .PR}}<dt>{{if eq $.Content.F.Source "gitlab"}}Merge request{{else}}Pull request{{end}}</dt><dd><a href="{{$.Content.PRURL}}">{{$.Content.PRRef}}</a></dd>{{end}}</dl>
 <ul class="checks">{{range $.Content.Results}}<li>{{if .Pass}}<span class="ok">✓</span>{{else if .Advisory}}<span class="b warn">advisory</span>{{else}}<span class="no">✗</span>{{end}} <b>{{.Property}}</b>: {{.Detail}}</li>{{end}}</ul></div>
-{{if or (eq .Status "verified") (eq .Status "open")}}<form method="post" action="../c/{{.ID}}/pr"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>{{if .PR}}Update the pull request{{else}}Open a pull request{{end}}</button></form>{{end}}
+{{if or (eq .Status "verified") (eq .Status "open")}}<form method="post" action="../c/{{.ID}}/pr"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>{{if eq $.Content.F.Source "gitlab"}}{{if .PR}}Update the merge request{{else}}Open a merge request{{end}}{{else}}{{if .PR}}Update the pull request{{else}}Open a pull request{{end}}{{end}}</button></form>{{end}}
 <pre>{{.Diff}}</pre>
 {{range $.Content.Canaries}}<div class="card">Canary <a href="/t/{{$.Tenant}}/canary/{{.ID}}"><span class="b {{badge .State}}">{{.State}}</span></a>
 started {{.CreatedAt.UTC.Format "2 Jan 15:04"}} by {{.CreatedBy}}{{with .Note}}: {{.}}{{end}}</div>{{end}}
@@ -481,6 +552,9 @@ func where(f store.Finding) string {
 		json.Unmarshal(f.Location, &a)
 		return "AWS " + a.Region + " " + a.Subject + " " + a.ARN
 	}
+	if f.Source == "gitlab" {
+		return "GitLab " + l.Repo + "/" + l.File + ":" + strconv.Itoa(l.Line) + " " + l.Subject
+	}
 	return l.Repo + "/" + l.File + ":" + strconv.Itoa(l.Line) + " " + l.Subject
 }
 
@@ -565,6 +639,14 @@ func (b *Board) formN(w http.ResponseWriter, r *http.Request, limit int64) (sess
 		http.Error(w, "form expired; reload the page", http.StatusForbidden)
 		return s, t, false
 	}
+	// Viewers read; only members change anything (tenant has read the
+	// role of a sign-in through the identity provider as it is now).
+	if s.role(t) != "member" {
+		pg := b.page(s, t, "Viewers cannot make changes")
+		pg.Content = "You can read this organisation's board. A member can give you member rights on the Access page."
+		render(w, http.StatusForbidden, errorPage, pg)
+		return s, t, false
+	}
 	return s, t, true
 }
 
@@ -642,9 +724,12 @@ func (b *Board) finding(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if c.PR != 0 {
-			var l struct{ Repo string }
+			var l struct{ Repo, Web string }
 			json.Unmarshal(f.Location, &l)
-			content["PRURL"] = fmt.Sprintf("%s/%s/pull/%d", strings.TrimSuffix(b.OAuth.WebBase, "/"), l.Repo, c.PR)
+			content["PRURL"], content["PRRef"] = fmt.Sprintf("%s/%s/pull/%d", strings.TrimSuffix(b.OAuth.WebBase, "/"), l.Repo, c.PR), fmt.Sprintf("#%d", c.PR)
+			if f.Source == "gitlab" {
+				content["PRURL"], content["PRRef"] = fmt.Sprintf("%s/-/merge_requests/%d", l.Web, c.PR), fmt.Sprintf("!%d", c.PR)
+			}
 		}
 		if e, err := b.P.DB.EvidenceFor(ctx, t, c.ID); err == nil {
 			content["E"] = e

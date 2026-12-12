@@ -87,7 +87,7 @@ func (p *Platform) Answer(ctx context.Context, tenant, finding, value, login str
 	}
 	owner, name, _ := strings.Cut(repo.FullName, "/")
 	_, err = p.DB.Enqueue(ctx, tenant, "scan.repo", fmt.Sprintf("%d/answer/%s=%s/%d", repo.ID, spec.Key, norm, p.now().UnixNano()),
-		scanPayload{repo.Installation, repo.ID, owner, name, "HEAD"})
+		scanPayload{Installation: repo.Installation, RepoID: repo.ID, Owner: owner, Repo: name, Ref: "HEAD"})
 	return norm, err
 }
 

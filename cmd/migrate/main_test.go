@@ -45,6 +45,37 @@ func TestCommands(t *testing.T) {
 	do(1, "optout", "remove", "example.net")
 	do(1, "optout", "add", "example.net") // no reason
 	do(1, "nonsense")
+	// Stage 5: the region is recorded once; a GitLab-only tenant and its
+	// identity provider are set up by the operator.
+	env["AUTOPILOT_REGION"] = "eu"
+	if out := do(0); !strings.Contains(out, "region eu") {
+		t.Fatalf("region: %s", out)
+	}
+	env["AUTOPILOT_REGION"] = "us"
+	if out := do(1); !strings.Contains(out, "serves region eu") {
+		t.Fatalf("region changed: %s", out)
+	}
+	delete(env, "AUTOPILOT_REGION")
+	out := do(0, "tenant", "add", "Initech")
+	id := strings.Fields(out)[1]
+	var reg, dir string
+	db.QueryRow(`SELECT region FROM tenant WHERE id = $1`, id).Scan(&reg)
+	db.QueryRow(`SELECT region FROM region_directory WHERE key = $1`, "tenant:"+id).Scan(&dir)
+	if reg != "eu" || dir != "eu" {
+		t.Fatalf("tenant region %q, directory %q", reg, dir)
+	}
+	do(1, "sso", "set", id, "https://login.initech.example", "autopilot", "initech.example") // no keys
+	env["DATA_KEYS"] = "k1:" + strings.Repeat("A", 43) + "="
+	do(1, "sso", "set", id, "https://login.initech.example", "autopilot", "initech.example") // no secret
+	env["SSO_CLIENT_SECRET"] = "s3cret"
+	do(0, "sso", "set", id, "https://login.initech.example", "autopilot", "initech.example")
+	do(0, "sso", "enforce", id, "on")
+	var on bool
+	db.QueryRow(`SELECT enforced FROM sso_connection WHERE tenant_id = $1`, id).Scan(&on)
+	if !on {
+		t.Fatal("enforcement not on")
+	}
+	do(1, "sso", "enforce", id, "maybe")
 	delete(env, "APP_PASSWORD")
 	if out := do(1); !strings.Contains(out, "APP_PASSWORD") {
 		t.Fatalf("missing password: %s", out)

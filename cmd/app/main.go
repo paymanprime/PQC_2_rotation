@@ -33,7 +33,9 @@ import (
 	"github.com/paymanprime/rotation_pqc/internal/labruns"
 	"github.com/paymanprime/rotation_pqc/internal/planner"
 	"github.com/paymanprime/rotation_pqc/internal/platform"
+	"github.com/paymanprime/rotation_pqc/internal/region"
 	"github.com/paymanprime/rotation_pqc/internal/s3obj"
+	"github.com/paymanprime/rotation_pqc/internal/seal"
 	"github.com/paymanprime/rotation_pqc/internal/selfcheck"
 	"github.com/paymanprime/rotation_pqc/internal/store"
 	"github.com/paymanprime/rotation_pqc/internal/sweep"
@@ -73,6 +75,12 @@ type Config struct {
 	ModelAKey        string // MODEL_PROVIDER_A_KEY, from Secrets Manager
 	ModelBKey        string // MODEL_PROVIDER_B_KEY
 	Once             string // "worker -once evidence-sign": run one kind of work and exit
+	// Stage 5, optional: without DATA_KEYS, GitLab and single sign-on are
+	// off; without PEER_HOSTS there is one region.
+	DataKeys     string // DATA_KEYS: id:base64,... AES-256 keys; the first seals, all open
+	Region5      string // AUTOPILOT_REGION: us or eu (default us)
+	PeerHosts    string // PEER_HOSTS: us=https://app.example.com,eu=https://eu.app.example.com
+	DirectoryKey string // DIRECTORY_KEY: shared by the regions' internal directory endpoint
 }
 
 func list(s string) []string {
@@ -94,7 +102,14 @@ func Load(mode string, get func(string) string) (Config, error) {
 		Probe:       get("PROBE_AFTER_MERGE") != "0" && get("PROBE_AFTER_MERGE") != "false",
 		RunnerCAKey: get("RUNNER_CA_KMS_KEY"), RunnerDomain: get("RUNNER_DOMAIN"), RunnerListen: get("RUNNER_LISTEN"), RunnerURL: get("RUNNER_URL"),
 		EvidenceBucket: get("EVIDENCE_BUCKET"), EvidenceP384Key: get("EVIDENCE_P384_KEY"), EvidenceMLDSAKey: get("EVIDENCE_MLDSA_KEY"),
-		ModelA: get("MODEL_PROVIDER_A"), ModelB: get("MODEL_PROVIDER_B"), ModelAKey: get("MODEL_PROVIDER_A_KEY"), ModelBKey: get("MODEL_PROVIDER_B_KEY")}
+		ModelA: get("MODEL_PROVIDER_A"), ModelB: get("MODEL_PROVIDER_B"), ModelAKey: get("MODEL_PROVIDER_A_KEY"), ModelBKey: get("MODEL_PROVIDER_B_KEY"),
+		DataKeys: get("DATA_KEYS"), Region5: get("AUTOPILOT_REGION"), PeerHosts: get("PEER_HOSTS"), DirectoryKey: get("DIRECTORY_KEY")}
+	if c.Region5 == "" {
+		c.Region5 = "us"
+	}
+	if err := c.checkStage5(); err != nil {
+		return c, err
+	}
 	if c.RunnerListen == "" {
 		c.RunnerListen = ":8443"
 	}
@@ -171,6 +186,10 @@ func main() {
 		os.Exit(1)
 	}
 	p := &platform.Platform{DB: &store.DB{SQL: db}, Log: log, Margin: 7 * 24 * time.Hour, Archive: 256 << 20, Scanner: c.Scanner, Labs: labs}
+	if err := stage5(p, c, log); err != nil {
+		log.Error("stage 5 configuration", "err", err)
+		os.Exit(2)
+	}
 	if mode == "web" {
 		b := &platform.Board{P: p, Key: []byte(c.SessionKey), BaseURL: c.BaseURL, Lifetime: 8 * time.Hour, RunnerURL: c.RunnerURL,
 			OAuth: ghapp.OAuth{ClientID: c.OAuthID, ClientSecret: c.OAuthSecret, WebBase: "https://github.com", APIBase: "https://api.github.com",
@@ -300,6 +319,67 @@ func stage4(ctx context.Context, p *platform.Platform, c Config, aws *awsconn.Cl
 	}
 	if len(g.Providers) > 0 {
 		p.Planner = g
+	}
+	return nil
+}
+
+// checkStage5 validates the Stage 5 settings; all are optional.
+func (c Config) checkStage5() error {
+	if c.Region5 != "us" && c.Region5 != "eu" {
+		return fmt.Errorf("AUTOPILOT_REGION %q: want us or eu", c.Region5)
+	}
+	if c.DataKeys != "" {
+		if _, err := seal.Parse(c.DataKeys); err != nil {
+			return fmt.Errorf("DATA_KEYS: %w", err)
+		}
+	}
+	hosts, err := peerHosts(c.PeerHosts)
+	if err != nil {
+		return err
+	}
+	if len(hosts) > 0 {
+		if _, ok := hosts[region.Region(c.Region5)]; !ok {
+			return fmt.Errorf("PEER_HOSTS does not name this region (%s)", c.Region5)
+		}
+	}
+	if len(hosts) > 1 && len(c.DirectoryKey) < 32 {
+		return errors.New("DIRECTORY_KEY must be at least 32 bytes when PEER_HOSTS names more than one region")
+	}
+	return nil
+}
+
+// peerHosts reads "us=https://app.example.com,eu=https://eu.app.example.com".
+func peerHosts(s string) (map[region.Region]string, error) {
+	out := map[region.Region]string{}
+	for _, kv := range list(s) {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || (k != "us" && k != "eu") || !strings.HasPrefix(v, "https://") || strings.HasSuffix(v, "/") {
+			return nil, fmt.Errorf("PEER_HOSTS entry %q: want us=https://host or eu=https://host", kv)
+		}
+		out[region.Region(k)] = v
+	}
+	return out, nil
+}
+
+// stage5 wires data keys, the region and its peers.
+func stage5(p *platform.Platform, c Config, log *slog.Logger) error {
+	if c.DataKeys != "" {
+		keys, err := seal.Parse(c.DataKeys)
+		if err != nil {
+			return err
+		}
+		p.Seal = keys
+	} else {
+		log.Warn("no DATA_KEYS: GitLab connections and single sign-on are off")
+	}
+	p.BaseURL = c.BaseURL
+	hosts, err := peerHosts(c.PeerHosts)
+	if err != nil {
+		return err
+	}
+	p.Region = region.Deployment{Here: region.Region(c.Region5), Hosts: hosts}
+	if len(hosts) > 1 {
+		p.Peers = &platform.Peers{Key: []byte(c.DirectoryKey), Here: p.Region.Here, Hosts: hosts, Client: &http.Client{Timeout: 10 * time.Second}}
 	}
 	return nil
 }

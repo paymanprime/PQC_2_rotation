@@ -10,13 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/paymanprime/rotation_pqc/internal/awsconn"
 	"github.com/paymanprime/rotation_pqc/internal/ghapp"
+	"github.com/paymanprime/rotation_pqc/internal/region"
 	"github.com/paymanprime/rotation_pqc/internal/scanjob"
+	"github.com/paymanprime/rotation_pqc/internal/seal"
 	"github.com/paymanprime/rotation_pqc/internal/store"
 )
 
@@ -83,6 +86,12 @@ type Platform struct {
 	Heads   *HeadSigner // the evidence head keys; the worker only
 	Exports ExportStore // the evidence bucket
 	Planner *Gateways   // the model providers; nil when none is configured
+	// Stage 5.
+	Seal       *seal.Keys                               // data keys: GitLab tokens and identity-provider secrets are stored sealed
+	BaseURL    string                                   // this region's public URL; the GitLab webhooks the worker registers point here
+	GitLabHTTP func(caPEM string) (*http.Client, error) // nil: GuardedHTTP
+	Region     region.Deployment                        // this region and, when there are others, their hosts
+	Peers      *Peers                                   // tells the other regions' directories what this one records
 }
 
 // Schedules. Recurring work is a chain of jobs, each queuing the next.
@@ -97,7 +106,8 @@ const (
 // Kinds are the job kinds the worker runs.
 var Kinds = []string{"scan.repo", "scan.cloud", "pr.open", "evidence.close", "probe.endpoint", "tenant.purge",
 	"canary.window", "rotation.stage", "deploykey.replace",
-	"evidence.sign", "evidence.export", "pki.step", "planner.plan"}
+	"evidence.sign", "evidence.export", "pki.step", "planner.plan",
+	"gitlab.connect", "gitlab.scan", "mr.open", "resign.matrix", "region.redeliver"}
 
 func (p *Platform) now() time.Time {
 	if p.Now != nil {
@@ -119,6 +129,11 @@ type scanPayload struct {
 	Owner        string `json:"owner"`
 	Repo         string `json:"repo"`
 	Ref          string `json:"ref"`
+	// Stage 5: a GitLab project (RepoID is GitLab's project ID, Repo its
+	// path with namespace).
+	Source     string `json:"source,omitempty"`
+	Connection string `json:"connection,omitempty"`
+	Web        string `json:"web,omitempty"`
 }
 
 // OnEvent turns one verified delivery into state changes and jobs. It is
@@ -135,6 +150,9 @@ func (p *Platform) OnEvent(ctx context.Context, e ghapp.Event) error {
 		case "created", "unsuspend", "new_permissions_accepted":
 			t, err := p.DB.RegisterInstallation(ctx, ev.Installation.ID, ev.Installation.Account.Login, ev.Installation.Account.ID)
 			if err != nil {
+				return err
+			}
+			if err := p.recordRegion(ctx, t, ev.Installation.ID); err != nil {
 				return err
 			}
 			if ev.Action == "unsuspend" {
@@ -210,7 +228,7 @@ func (p *Platform) OnEvent(ctx context.Context, e ghapp.Event) error {
 		}
 		owner, name, _ := strings.Cut(ev.Repository.FullName, "/")
 		_, err = p.DB.Enqueue(ctx, t, "scan.repo", fmt.Sprintf("%d/%s", ev.Repository.ID, ev.After),
-			scanPayload{ev.Installation.ID, ev.Repository.ID, owner, name, ev.After})
+			scanPayload{Installation: ev.Installation.ID, RepoID: ev.Repository.ID, Owner: owner, Repo: name, Ref: ev.After})
 		return err
 	case "pull_request":
 		var ev ghapp.PullRequestEvent
@@ -265,7 +283,7 @@ func (p *Platform) rescanAll(ctx context.Context, tenant string, installation in
 		}
 		owner, name, _ := strings.Cut(r.FullName, "/")
 		if _, err := p.DB.Enqueue(ctx, tenant, "scan.repo", fmt.Sprintf("%d/%s", r.ID, delivery),
-			scanPayload{installation, r.ID, owner, name, "HEAD"}); err != nil {
+			scanPayload{Installation: installation, RepoID: r.ID, Owner: owner, Repo: name, Ref: "HEAD"}); err != nil {
 			return err
 		}
 	}
@@ -284,7 +302,7 @@ func (p *Platform) addRepos(ctx context.Context, tenant string, inst ghapp.Insta
 		owner, name, _ := strings.Cut(r.FullName, "/")
 		// The first scan reads the default branch as it is now.
 		if _, err := p.DB.Enqueue(ctx, tenant, "scan.repo", fmt.Sprintf("%d/initial", r.ID),
-			scanPayload{inst.ID, r.ID, owner, name, "HEAD"}); err != nil {
+			scanPayload{Installation: inst.ID, RepoID: r.ID, Owner: owner, Repo: name, Ref: "HEAD"}); err != nil {
 			return err
 		}
 	}

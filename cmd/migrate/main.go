@@ -10,6 +10,16 @@
 //	migrate optout add DOMAIN REASON add an opt-out and stop watches of the domain
 //	migrate optout remove DOMAIN
 //	migrate optout list
+//
+// Stage 5:
+//
+//	migrate                          also records AUTOPILOT_REGION (us or eu) as this database's region, once
+//	migrate tenant add NAME          create a tenant with no GitHub installation (a GitLab-only customer); prints its ID
+//	migrate sso set TENANT ISSUER CLIENT_ID DOMAIN[,DOMAIN...]
+//	                                 set a tenant's identity provider; the secret is read from SSO_CLIENT_SECRET
+//	                                 and sealed with DATA_KEYS
+//	migrate sso enforce TENANT on|off
+//	                                 break glass: change enforcement when the provider cannot be signed in through
 package main
 
 import (
@@ -24,7 +34,10 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/paymanprime/rotation_pqc/internal/pgstore"
+	"github.com/paymanprime/rotation_pqc/internal/platform"
 	"github.com/paymanprime/rotation_pqc/internal/schema"
+	"github.com/paymanprime/rotation_pqc/internal/seal"
+	"github.com/paymanprime/rotation_pqc/internal/store"
 )
 
 func main() {
@@ -66,6 +79,12 @@ func command(ctx context.Context, db *sql.DB, args []string, getenv func(string)
 		}
 		if len(applied) == 0 {
 			fmt.Fprintln(out, "no pending migrations")
+		}
+		if r := getenv("AUTOPILOT_REGION"); r != "" {
+			if err := schema.SetRegion(ctx, db, r); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "region %s\n", r)
 		}
 		if err := schema.SetAppRole(ctx, db, role, pw); err != nil {
 			return err
@@ -127,6 +146,79 @@ func command(ctx context.Context, db *sql.DB, args []string, getenv func(string)
 			}
 			return nil
 		}
+	case "tenant":
+		if len(args) == 3 && args[1] == "add" {
+			return addTenant(ctx, db, args[2], out)
+		}
+	case "sso":
+		switch {
+		case len(args) == 6 && args[1] == "set":
+			return setSSO(ctx, db, args[2], args[3], args[4], args[5], getenv, out)
+		case len(args) == 4 && args[1] == "enforce" && (args[3] == "on" || args[3] == "off"):
+			d := &store.DB{SQL: db}
+			if err := d.SetSSOEnforced(ctx, args[2], args[3] == "on", "operator", time.Now()); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "single sign-on enforcement %s for %s (recorded in its evidence chain)\n", args[3], args[2])
+			return nil
+		}
 	}
-	return fmt.Errorf("usage: migrate [apply | status | optout add DOMAIN REASON | optout remove DOMAIN | optout list]")
+	return fmt.Errorf("usage: migrate [apply | status | optout add DOMAIN REASON | optout remove DOMAIN | optout list | " +
+		"tenant add NAME | sso set TENANT ISSUER CLIENT_ID DOMAINS | sso enforce TENANT on|off]")
+}
+
+// addTenant creates a tenant in this database's region and has the other
+// regions told where it is.
+func addTenant(ctx context.Context, db *sql.DB, name string, out io.Writer) error {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 100 {
+		return fmt.Errorf("tenant name %q", name)
+	}
+	d := &store.DB{SQL: db}
+	id, err := d.AddTenant(ctx, name)
+	if err != nil {
+		return err
+	}
+	var reg string
+	if err := db.QueryRowContext(ctx, `SELECT region FROM tenant WHERE id = $1`, id).Scan(&reg); err != nil {
+		return err
+	}
+	if _, err := d.SetDirectory(ctx, "tenant:"+id, reg); err != nil {
+		return err
+	}
+	if _, err := d.Enqueue(ctx, id, "region.redeliver", "tenant:"+id, map[string]string{"key": "tenant:" + id, "region": reg}); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "tenant %s (%s) in region %s; its people sign in at /sso/%s/login once its identity provider is set\n", id, name, reg, id)
+	return nil
+}
+
+func setSSO(ctx context.Context, db *sql.DB, tenant, issuer, client, domains string, getenv func(string) string, out io.Writer) error {
+	keys, err := seal.Parse(getenv("DATA_KEYS"))
+	if err != nil {
+		return fmt.Errorf("DATA_KEYS: %w", err)
+	}
+	secret := getenv("SSO_CLIENT_SECRET")
+	if secret == "" {
+		return fmt.Errorf("SSO_CLIENT_SECRET is required")
+	}
+	if !strings.HasPrefix(issuer, "https://") {
+		return fmt.Errorf("the issuer must be an https URL")
+	}
+	sealed, err := keys.Seal(platform.SSOSecretOwner(tenant), []byte(secret))
+	if err != nil {
+		return err
+	}
+	var ds []string
+	for _, x := range strings.Split(strings.ToLower(domains), ",") {
+		if x = strings.TrimSpace(x); x != "" {
+			ds = append(ds, x)
+		}
+	}
+	d := &store.DB{SQL: db}
+	if err := d.SetSSO(ctx, tenant, store.SSOConnection{Issuer: issuer, ClientID: client, SecretSealed: sealed, AllowedDomains: ds, ChangedBy: "operator"}, time.Now()); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "identity provider %s set for %s; enforcement is off until turned on from a sign-in through it\n", issuer, tenant)
+	return nil
 }

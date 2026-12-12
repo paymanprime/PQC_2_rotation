@@ -52,7 +52,7 @@ func TestBoardSnapshots(t *testing.T) {
 	run := sealedRun("2026-12-10.nginx-1.openssl-3.5.lab", "kex/nginx@1", "openssl 3.5", true)
 	reg, _ := labruns.New([]labruns.Run{run})
 	e.p.Labs = reg
-	e.db.Enqueue(ctx, ta, "scan.repo", "70/snap", scanPayload{7, 70, "acme", "infra", "HEAD"})
+	e.db.Enqueue(ctx, ta, "scan.repo", "70/snap", scanPayload{Installation: 7, RepoID: 70, Owner: "acme", Repo: "infra", Ref: "HEAD"})
 	e.runAll()
 	c, _ := e.db.ChangeForFinding(ctx, ta, api)
 	e.p.RequestPR(ctx, ta, c.ID)

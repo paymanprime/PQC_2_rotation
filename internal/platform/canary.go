@@ -604,8 +604,8 @@ func (p *Platform) commentDecision(ctx context.Context, tenant string, c store.C
 		return
 	}
 	f, err := p.DB.FindingByID(ctx, tenant, ch.FindingID)
-	if err != nil {
-		return
+	if err != nil || f.Source != "repo" {
+		return // GitLab merge requests get no comment yet; the board has the decision
 	}
 	var loc struct{ Repo string }
 	json.Unmarshal(f.Location, &loc)

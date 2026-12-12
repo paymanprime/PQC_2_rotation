@@ -219,14 +219,14 @@ func TestOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.p.Labs = reg
-	e.db.Enqueue(ctx, ta, "scan.repo", "70/lab-1", scanPayload{7, 70, "acme", "infra", "HEAD"})
+	e.db.Enqueue(ctx, ta, "scan.repo", "70/lab-1", scanPayload{Installation: 7, RepoID: 70, Owner: "acme", Repo: "infra", Ref: "HEAD"})
 	e.runAll()
 	if c, _ := e.db.ChangeByID(ctx, ta, ch.ID); c.Status != "unverified" || c.LabRun != "run-nginx-fail" {
 		t.Fatalf("with a failing run: %+v", c)
 	}
 	reg, _ = labruns.New([]labruns.Run{bad, good})
 	e.p.Labs = reg
-	e.db.Enqueue(ctx, ta, "scan.repo", "70/lab-2", scanPayload{7, 70, "acme", "infra", "HEAD"})
+	e.db.Enqueue(ctx, ta, "scan.repo", "70/lab-2", scanPayload{Installation: 7, RepoID: 70, Owner: "acme", Repo: "infra", Ref: "HEAD"})
 	e.runAll()
 	c, _ := e.db.ChangeByID(ctx, ta, ch.ID)
 	var results []struct {
@@ -371,7 +371,7 @@ func TestOperations(t *testing.T) {
 		t.Fatal("findings of a removed repository are still on the queue")
 	}
 	before := len(e.gh.Requests)
-	e.db.Enqueue(ctx, ta, "scan.repo", "71/after-removal", scanPayload{7, 71, "acme", "ops", "HEAD"})
+	e.db.Enqueue(ctx, ta, "scan.repo", "71/after-removal", scanPayload{Installation: 7, RepoID: 71, Owner: "acme", Repo: "ops", Ref: "HEAD"})
 	e.runAll()
 	if len(e.gh.Requests) != before {
 		t.Fatalf("a removed repository was fetched: %v", e.gh.Requests[before:])
@@ -384,7 +384,7 @@ func TestOperations(t *testing.T) {
 		t.Fatalf("sign-in while suspended: %d", resp.StatusCode)
 	}
 	before = len(e.gh.Requests)
-	e.db.Enqueue(ctx, ta, "scan.repo", "70/while-suspended", scanPayload{7, 70, "acme", "infra", "HEAD"})
+	e.db.Enqueue(ctx, ta, "scan.repo", "70/while-suspended", scanPayload{Installation: 7, RepoID: 70, Owner: "acme", Repo: "infra", Ref: "HEAD"})
 	e.runAll()
 	if len(e.gh.Requests) != before {
 		t.Fatalf("GitHub called for a suspended installation: %v", e.gh.Requests[before:])

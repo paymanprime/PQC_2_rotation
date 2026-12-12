@@ -72,3 +72,39 @@ func TestLoad(t *testing.T) {
 		t.Fatal(c, err)
 	}
 }
+
+// TestLoadStage5: data keys, the region and the peers are optional but
+// checked when given.
+func TestLoadStage5(t *testing.T) {
+	web := map[string]string{"DATABASE_URL": "postgres://app@db/autopilot", "BASE_URL": "https://app.example.com", "SESSION_KEY": strings.Repeat("k", 32),
+		"WEBHOOK_SECRETS": "s", "GITHUB_CLIENT_ID": "Iv1.x", "GITHUB_CLIENT_SECRET": "s", "SCANNER_ROLE_ARN": "arn:aws:iam::1:role/s"}
+	get := func(k string) string { return web[k] }
+	c, err := Load("web", get)
+	if err != nil || c.Region5 != "us" {
+		t.Fatal(c.Region5, err)
+	}
+	for k, v := range map[string]string{"AUTOPILOT_REGION": "ap", "DATA_KEYS": "k1:short", "PEER_HOSTS": "us=http://app.example.com"} {
+		web[k] = v
+		if _, err := Load("web", get); err == nil {
+			t.Fatalf("%s=%s accepted", k, v)
+		}
+		delete(web, k)
+	}
+	web["DATA_KEYS"] = "k1:" + strings.Repeat("A", 43) + "="
+	web["PEER_HOSTS"] = "eu=https://eu.app.example.com"
+	if _, err := Load("web", get); err == nil || !strings.Contains(err.Error(), "does not name this region") {
+		t.Fatalf("peers without this region: %v", err)
+	}
+	web["PEER_HOSTS"] = "us=https://app.example.com, eu=https://eu.app.example.com"
+	if _, err := Load("web", get); err == nil || !strings.Contains(err.Error(), "DIRECTORY_KEY") {
+		t.Fatalf("two regions without a directory key: %v", err)
+	}
+	web["DIRECTORY_KEY"] = strings.Repeat("d", 32)
+	if c, err = Load("web", get); err != nil {
+		t.Fatal(err)
+	}
+	hosts, _ := peerHosts(c.PeerHosts)
+	if len(hosts) != 2 || hosts["eu"] != "https://eu.app.example.com" {
+		t.Fatal(hosts)
+	}
+}
