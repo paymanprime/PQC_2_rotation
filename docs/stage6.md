@@ -275,7 +275,11 @@ coverage of the new packages: `datakeys` 91.4%, `cmk` 89.1%, `auditlog`
 86.0%, `pqhpke` 82.2%, `scim` 80.1%; `mtc` 87.0% with the S6.4 code. The
 four new fuzz targets ran 15 to 45 seconds each; the `.sops.yaml` edit's
 first run found a file it edited wrongly, fixed below. `check.py` passes Stage 6's 74 checks and Stage 5's 70.
-`scripts/ci/newest-stage.sh` passes. Terraform itself was not run (no
+`scripts/ci/newest-stage.sh` passes, `scripts/release/test_release.sh`
+passes, and `scripts/rollout.sh` takes `env/ded-bigco.tfvars` with its
+backend file and refuses an `AWS_REGION` other than the cell's. All of
+this was run again on a fresh clone of the branch before pushing, the race
+suite included. Terraform itself was not run (no
 Terraform binary here): the configuration was parsed with python-hcl2 and
 checked for references and formatting by script; CI's `terraform (stage6)`
 job validates it.
