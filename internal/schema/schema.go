@@ -185,6 +185,10 @@ func SetAppRole(ctx context.Context, db *sql.DB, role, password string) error {
 		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO `+role,
 		`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO `+role,
 	)
+	// The deployment's region (Stage 5) is set by this task, never by the
+	// services.
+	stmts = append(stmts, `DO $$ BEGIN IF to_regclass('public.deployment') IS NOT NULL THEN
+		EXECUTE 'REVOKE INSERT, UPDATE, DELETE ON deployment FROM `+role+`'; END IF; END $$`)
 	// The evidence chain is append-only for the services (Stage 4): they
 	// may add records, heads and keys, never change or remove them. The
 	// tables exist only once 006 has run, so each revoke is conditional.
@@ -245,4 +249,24 @@ func SCRAMVerifier(password string, salt []byte, iter int) (string, error) {
 	server := mac(salted, "Server Key")
 	b64 := base64.StdEncoding.EncodeToString
 	return fmt.Sprintf("SCRAM-SHA-256$%d:%s$%s:%s", iter, b64(salt), b64(stored[:]), b64(server)), nil
+}
+
+// SetRegion records which region this database serves (Stage 5). It is
+// set once: a database that serves one region refuses another, so a
+// misconfigured task cannot relabel a deployment's tenants.
+func SetRegion(ctx context.Context, db *sql.DB, region string) error {
+	if region != "us" && region != "eu" {
+		return fmt.Errorf("region %q: want us or eu", region)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO deployment (region) VALUES ($1) ON CONFLICT (only_row) DO NOTHING`, region); err != nil {
+		return err
+	}
+	var have string
+	if err := db.QueryRowContext(ctx, `SELECT region FROM deployment`).Scan(&have); err != nil {
+		return err
+	}
+	if have != region {
+		return fmt.Errorf("this database serves region %s, not %s", have, region)
+	}
+	return nil
 }

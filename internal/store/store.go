@@ -158,6 +158,15 @@ type Finding struct {
 // SaveScan stores one repository scan: findings seen are inserted or
 // refreshed; open findings of that repository not seen are resolved.
 func (d *DB) SaveScan(ctx context.Context, tenant string, repo int64, sha string, fs []Finding, now time.Time) error {
+	return d.SaveScanFrom(ctx, tenant, "repo", repo, sha, fs, now)
+}
+
+// SaveScanFrom is SaveScan for a source: "repo" (a GitHub repository) or
+// "gitlab" (a GitLab project).
+func (d *DB) SaveScanFrom(ctx context.Context, tenant, source string, repo int64, sha string, fs []Finding, now time.Time) error {
+	if source != "repo" && source != "gitlab" {
+		return fmt.Errorf("source %q", source)
+	}
 	return d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
 		seen := []string{}
 		for _, f := range fs {
@@ -165,20 +174,24 @@ func (d *DB) SaveScan(ctx context.Context, tenant string, repo int64, sha string
 				f.Detail = json.RawMessage(`{}`)
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO finding (tenant_id, repo_id, source, fid, surface, rule, client, location, current, target, status, due, detail, last_seen)
-				VALUES ($1, $2, 'repo', $3, $4, $5, $6, $7, $8, NULLIF($9, ''), $10, $11, $12, $13)
+				VALUES ($1, $2, $14, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), $10, $11, $12, $13)
 				ON CONFLICT (tenant_id, source, fid) DO UPDATE SET rule = EXCLUDED.rule, location = EXCLUDED.location, current = EXCLUDED.current,
 				  target = EXCLUDED.target, status = EXCLUDED.status, due = EXCLUDED.due, detail = EXCLUDED.detail, last_seen = EXCLUDED.last_seen, resolved_at = NULL`,
-				tenant, repo, f.FID, f.Surface, f.Rule, f.Client, string(f.Location), f.Current, f.Target, f.Status, f.Due, string(f.Detail), now); err != nil {
+				tenant, repo, f.FID, f.Surface, f.Rule, f.Client, string(f.Location), f.Current, f.Target, f.Status, f.Due, string(f.Detail), now, source); err != nil {
 				return err
 			}
 			seen = append(seen, f.FID)
 		}
 		b, _ := json.Marshal(seen)
-		if _, err := tx.ExecContext(ctx, `UPDATE finding SET resolved_at = $3 WHERE repo_id = $1 AND source = 'repo' AND resolved_at IS NULL
-			AND NOT (fid = ANY (ARRAY(SELECT jsonb_array_elements_text($2::jsonb))))`, repo, string(b), now); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE finding SET resolved_at = $3 WHERE repo_id = $1 AND source = $4 AND resolved_at IS NULL
+			AND NOT (fid = ANY (ARRAY(SELECT jsonb_array_elements_text($2::jsonb))))`, repo, string(b), now, source); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE repository SET last_scanned_sha = $2 WHERE id = $1`, repo, sha)
+		q := `UPDATE repository SET last_scanned_sha = $2 WHERE id = $1`
+		if source == "gitlab" {
+			q = `UPDATE gitlab_project SET last_scanned_sha = $2 WHERE id = $1`
+		}
+		_, err := tx.ExecContext(ctx, q, repo, sha)
 		return err
 	})
 }
@@ -395,7 +408,7 @@ func (d *DB) Claim(ctx context.Context, kinds []string, lease time.Duration) (*J
 		WHERE id = (SELECT id FROM job WHERE done_at IS NULL AND run_after <= now() AND (locked_until IS NULL OR locked_until < now())
 		            AND kind = ANY (ARRAY(SELECT jsonb_array_elements_text($1::jsonb)))
 		            ORDER BY run_after, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING id, tenant_id, kind, key, payload, attempts`, string(b), fmt.Sprintf("%d seconds", int(lease.Seconds()))).
+		RETURNING id, COALESCE(tenant_id::text, ''), kind, key, payload, attempts`, string(b), fmt.Sprintf("%d seconds", int(lease.Seconds()))).
 		Scan(&j.ID, &j.Tenant, &j.Kind, &j.Key, &p, &j.Attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

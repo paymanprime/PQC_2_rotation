@@ -76,6 +76,9 @@ func (d *DB) PurgeTenant(ctx context.Context, tenant string) (bool, error) {
 			return err
 		}
 		for _, q := range []string{
+			// Stage 5: single sign-on, GitLab, re-signing.
+			`DELETE FROM sso_pending`, `DELETE FROM sso_identity`, `DELETE FROM sso_connection`,
+			`DELETE FROM gitlab_project`, `DELETE FROM gitlab_connection`, `DELETE FROM resign_release`,
 			// Stage 4: graphs name repositories.
 			`DELETE FROM pki_graph`, `DELETE FROM pki_plan`, `DELETE FROM pki_readiness`, `DELETE FROM planner_setting`, `DELETE FROM planner_call`,
 			// Stage 3 next: canaries name changes, rotations and deploy
