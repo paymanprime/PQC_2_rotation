@@ -130,7 +130,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r scripts/ci/requirements.txt
-      - run: python3 -I scripts/controls/check.py deploy/terraform/stage5 --json controls.json
+      - run: python3 -I scripts/controls/check.py deploy/terraform/stage6 --json controls.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -163,6 +163,13 @@ jobs:
           - { pkg: ./internal/gitlab, fn: FuzzWebhookHeaders }
           - { pkg: ./internal/microvm, fn: FuzzReadResult }
           - { pkg: ./internal/mtc, fn: FuzzParseProof }
+          # Stage 6: age recipients from customers' repositories, MTC
+          # properties and trust-anchor lists from CAs and clients, SCIM
+          # PATCH bodies from identity providers, and the .sops.yaml edit.
+          - { pkg: ./internal/datakeys, fn: FuzzClassifyAge }
+          - { pkg: ./internal/datakeys, fn: FuzzReplaceRecipients }
+          - { pkg: ./internal/mtc, fn: FuzzProperties }
+          - { pkg: ./internal/scim, fn: FuzzPatch }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -229,7 +236,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir: [org, bootstrap, images, stage0, stage1, stage2, stage3, stage4, stage5, lab]
+        dir: [org, bootstrap, images, stage0, stage1, stage2, stage3, stage4, stage5, stage6, lab]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

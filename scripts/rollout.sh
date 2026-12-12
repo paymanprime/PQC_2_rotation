@@ -28,10 +28,10 @@
 set -eu
 : "${STATE_BUCKET:?}" "${IMAGE:?}" "${ALERTS_IMAGE:?}" "${MIGRATE_IMAGE:?}" "${SWEEP_IMAGE:?}" "${APP_IMAGE:?}" "${SCAN_IMAGE:?}"
 [ $# -ge 1 ] || { echo "usage: $0 VARFILE..." >&2; exit 2; }
-tf() { terraform -chdir=deploy/terraform/stage5 "$@"; }
+tf() { terraform -chdir=deploy/terraform/stage6 "$@"; }
 backend="${1%.tfvars}.hcl"
-[ -f "deploy/terraform/stage5/$backend" ] || { echo "no backend file $backend beside $1" >&2; exit 2; }
-want=$(sed -n 's/^region *= *"\(.*\)"/\1/p' "deploy/terraform/stage5/$1")
+[ -f "deploy/terraform/stage6/$backend" ] || { echo "no backend file $backend beside $1" >&2; exit 2; }
+want=$(sed -n 's/^region *= *"\(.*\)"/\1/p' "deploy/terraform/stage6/$1")
 [ -z "$want" ] || [ "${AWS_REGION:-}" = "$want" ] || { echo "AWS_REGION is '${AWS_REGION:-}' but $1 deploys $want" >&2; exit 2; }
 tf init -input=false -reconfigure -backend-config="$backend" -backend-config="bucket=$STATE_BUCKET"
 varfiles=""

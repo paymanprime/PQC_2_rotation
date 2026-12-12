@@ -13,3 +13,5 @@ python-hcl2==8.2.0
 securesystemslib==1.3.1
 jsonschema==4.26.0
 PyYAML==6.0.3
+# Stage 6: the audit-export decryption script and the HPKE cross-checks
+# use cryptography's HPKE and ML-KEM (50 or later), pinned above.

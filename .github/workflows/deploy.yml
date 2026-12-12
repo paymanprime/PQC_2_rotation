@@ -3,7 +3,8 @@
 # Section 12.2: migrations between two applies; Stage 2: six images, with
 # the GitHub App's web and worker services and its scan sandbox; Stage 3:
 # runner control, from the App's image; Stage 5: the EU deployment, after
-# production, only when the repository variable EU_PRODUCTION is "true").
+# production, only when the repository variable EU_PRODUCTION is "true";
+# Stage 6: each dedicated cell listed in DEDICATED_CELLS, after production).
 #
 # Nothing runs until the AWS accounts exist and the repository variable
 # DEPLOY_ENABLED is "true"; docs/bootstrap-aws.md lists every variable this
@@ -228,6 +229,49 @@ jobs:
           state-bucket: ${{ vars.TF_STATE_BUCKET }}
           var-files: env/eu-prod.tfvars
           aws-region: eu-central-1
+          peer-hosts: ${{ vars.PEER_HOSTS }}
+          domain: ${{ vars.DOMAIN }}
+          zone-id: ${{ vars.ZONE_ID }}
+          alert-email: ${{ vars.ALERT_EMAIL }}
+          abuse-email: ${{ vars.ABUSE_EMAIL }}
+          app-domain: ${{ vars.APP_DOMAIN }}
+          github-app-id: ${{ vars.GITHUB_APP_ID }}
+          github-client-id: ${{ vars.GITHUB_CLIENT_ID }}
+          runner-domain: ${{ vars.RUNNER_DOMAIN }}
+
+  # Stage 6: dedicated cells (S6.8), each a complete deployment in its own
+  # account with its own GitHub environment, named for the cell, and its own
+  # approval (deploy/runbooks/dedicated-cell.md). DEDICATED_CELLS lists them
+  # as JSON, e.g. [{"cell":"ded-bigco","region":"us-east-1"}].
+  dedicated-cells:
+    needs: [image, production]
+    if: vars.DEDICATED_CELLS != '' && vars.DEDICATED_CELLS != '[]' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.production)
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: ${{ fromJSON(vars.DEDICATED_CELLS || '[]') }}
+    runs-on: ubuntu-24.04
+    environment: ${{ matrix.cell.cell }} # a person approves; the environment allows only main
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/deploy
+        with:
+          role: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          registry-account: ${{ vars.ECR_ACCOUNT_ID }}
+          image: ${{ needs.image.outputs.image }}
+          alerts-image: ${{ needs.image.outputs.alerts }}
+          migrate-image: ${{ needs.image.outputs.migrate }}
+          sweep-image: ${{ needs.image.outputs.sweep }}
+          app-image: ${{ needs.image.outputs.app }}
+          scan-image: ${{ needs.image.outputs.scan }}
+          state-bucket: ${{ vars.TF_STATE_BUCKET }}
+          var-files: env/${{ matrix.cell.cell }}.tfvars
+          aws-region: ${{ matrix.cell.region }}
           peer-hosts: ${{ vars.PEER_HOSTS }}
           domain: ${{ vars.DOMAIN }}
           zone-id: ${{ vars.ZONE_ID }}

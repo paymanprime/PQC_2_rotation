@@ -32,7 +32,7 @@ inputs:
     description: Terraform state bucket of this account
     required: true
   var-files:
-    description: Space-separated tfvars files, relative to deploy/terraform/stage5
+    description: Space-separated tfvars files, relative to deploy/terraform/stage6
     required: true
   aws-region:
     description: The region this environment deploys to (Stage 5; its tfvars name the same)

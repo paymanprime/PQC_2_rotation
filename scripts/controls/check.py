@@ -213,7 +213,12 @@ def residency(r):
         state = dict(re.findall(r'^(\w+)\s*=\s*"([^"]*)"', open(hcl).read(), re.M)) if os.path.exists(hcl) else {}
         region, code = vals.get("region", ""), vals.get("region_code", "")
         ok = bool(region) and bool(code) and region.startswith(code + "-") and state.get("region") == region
-        out.append((f"env {env}: region {region or '?'} code {code or '?'} state {state.get('region', '?')}", ok, f"env/{env}.tfvars"))
+        # Stage 6: a dedicated cell's environment file, state key and cell
+        # name agree, so two cells can never share a state or a name.
+        cell = vals.get("cell", "")
+        if cell or env.startswith("ded-"):
+            ok = ok and cell == env and f"/{cell}/" in state.get("key", "")
+        out.append((f"env {env}: region {region or '?'} code {code or '?'} cell {cell or '-'} state {state.get('region', '?')}", ok, f"env/{env}.tfvars"))
     return out
 
 
