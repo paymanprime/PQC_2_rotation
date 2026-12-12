@@ -4,6 +4,21 @@ Releases of the `autopilot` command-line tool and, from Stage 3, of the
 customer-side runner. The release workflow publishes the section whose
 heading matches the tag.
 
+## v0.4.0 (planned: Stage 5, M9, with version 2.1)
+
+The verifier as a check in the customer's own CI.
+
+- `autopilot-verify` for Linux (amd64, arm64), as
+  `autopilot-verify_<version>_linux_<arch>.tar.gz` in `SHA256SUMS`, signed
+  with the release's ML-DSA-65 key and Sigstore like every other file.
+- It judges a change by scanning the base and head trees: a setting made
+  weaker, post-quantum protection lost or a file that stops parsing fails
+  the check; it writes SARIF (GitHub code scanning) and a Code Quality
+  report (GitLab merge requests).
+- The GitHub Action `paymanprime/rotation_pqc/ci/github/verify` and the
+  GitLab CI/CD component `ci/gitlab/templates/verify.yml` download it and
+  check it against the SHA-256 you pin.
+
 ## v0.3.0 (planned: Stage 3, M6)
 
 The customer-side runner, for canaries and host-key rotation.

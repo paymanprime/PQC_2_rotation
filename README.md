@@ -4,7 +4,7 @@ The Classical-Crypto Triage and Rotation Autopilot, built stage by stage
 from the plans of December 2026. This repository holds the product's code,
 its infrastructure and its delivery pipeline.
 
-**Current stage: Stage 4, internal PKI, evidence and assurance (version 2).**
+**Current stage: Stage 5, after Gate 3 (versions 2.1 and 3, SOC 2 Type II).**
 Stage 1 was the certificate wedge: from 15 March 2027 Chrome stops trusting
 certificate chains that include a CA certificate with an ECDSA P-256 key,
 and Stage 1 gave design partners a command-line tool, e-mail alerts and
@@ -65,6 +65,26 @@ a tamper-evident record of everything the product does, and assurance:
 - **SOC 2 controls in code** (`internal/controls`, `scripts/controls`), an
   audit trail kept 400 days under Object Lock, and ML-DSA tokens.
 
+Stage 5 widens where the product works and who can use it:
+
+- **GitLab** (`internal/gitlab`): a group or project connected with an
+  access token, webhooks the product registers itself, scans on push, and
+  merge requests from its own branch with a commit status.
+- **Single sign-on** (`internal/sso`): a tenant's OpenID Connect provider,
+  viewers and members, and enforcement that turns GitHub sign-in off; every
+  access change is an evidence record.
+- **The CI check** (`cmd/autopilot-verify`, `ci/`): the verifier in the
+  customer's own GitHub Actions or GitLab CI, with SARIF and Code Quality
+  reports.
+- **The EU region** (`internal/region`, `deploy/terraform/stage5`): one
+  deployment per region, a guard and a webhook forwarder, a region
+  directory, and a residency control (RES-1) on the Terraform.
+- **Release re-signing** (`internal/resign`): DSSE envelopes with ECDSA and
+  ML-DSA checked against the verifiers consumers run; **Merkle Tree
+  Certificates** (`internal/mtc`); **Google Cloud** in Terraform
+  (`internal/gcp`); a **Firecracker microVM lab** (`internal/microvm`); and
+  the **Type II operating tests** (`cmd/operating`).
+
 ## Layout
 
 | Path | What |
@@ -94,8 +114,12 @@ a tamper-evident record of everything the product does, and assurance:
 | `internal/hostkey`, `tokenkey`, `deploykey`, `cbom` | Host-key, token-key and deploy-key rotation; the CBOM |
 | `internal/pki`, `evidence`, `planner`, `controls` | Stage 4: the PKI graph and playbook; canonical JSON, the hash chain, signed heads and exports; the model gateway and planner; the SOC 2 control catalogue |
 | `cmd/plannereval` | The planner's first-attempt pass rate on the evaluation suite, per provider |
+| `internal/gitlab`, `fakegl`, `sso`, `seal`, `region` | Stage 5: the GitLab connector and a fake GitLab; OpenID Connect sign-in; secrets sealed under the data keys; regions, the guard and the forwarder |
+| `internal/civerify`, `cmd/autopilot-verify`, `ci/` | Stage 5: the verifier as a CI check, the GitHub Action and the GitLab component |
+| `internal/resign`, `mtc`, `gcp`, `microvm` | Stage 5: release re-signing and the verifier matrix; Merkle Tree Certificates; Google Cloud in Terraform; the microVM lab's jobs |
+| `cmd/operating` | Stage 5: the SOC 2 Type II operating tests over an exported population |
 | `third_party/pq` | `github.com/lib/pq` v1.12.3, copied unchanged (see its README) |
-| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0` to `stage3`, `stage4` (the service now), `lab` (the lab account) |
+| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0` to `stage4`, `stage5` (the service now, per region), `lab` (the lab account) |
 | `deploy/lab`, `deploy/runbooks`, `deploy/helm` | The lab runner image and the monthly rehearsal; runbooks for the App's setup, key and operations; the runner's Helm chart |
 | `scripts/` | Rollout, smoke test, sweep, opt-outs, releases, root store and third-party checks, scratch PostgreSQL |
 | `docs/` | Bootstrap, runbooks, deadline day, launch checklist, notes on each stage |
@@ -114,13 +138,14 @@ eval "$(scripts/pgtest.sh start)"      # a scratch PostgreSQL; without it, datab
 go test -race -count=1 ./...
 scripts/pgtest.sh stop
 scripts/release/test_release.sh        # needs Python cryptography >= 50
-python3 -I scripts/controls/check.py deploy/terraform/stage4   # SOC 2 controls in code
+python3 -I scripts/controls/check.py deploy/terraform/stage5   # SOC 2 controls in code, RES-1 included
 ```
 
 From Stage 4 the ML-DSA lab, evidence and token tests call real peers and
 skip, saying so, where one is missing: Python with the packages in
 `scripts/ci/requirements.txt` (cryptography with ML-DSA and OpenSSL 4.0,
-pyOpenSSL, rfc8785, python-hcl2), Node 22 and Java 21. CI installs them.
+pyOpenSSL, rfc8785, python-hcl2; from Stage 5 securesystemslib, jsonschema
+and PyYAML), Node 22 and Java 21. CI installs them.
 
 The lab tests that start nginx, sshd, HAProxy and Apache need root and skip
 without it; CI runs them as root in the `lab` job. To record lab runs on
@@ -179,9 +204,11 @@ to staging (infrastructure, then migrations, then the new images), runs the
 smoke tests, waits for a person's approval and does the same in production.
 The App starts once its GitHub secrets and key are in place
 ([`deploy/runbooks/app-setup.md`](deploy/runbooks/app-setup.md)).
-Releases of the tool and of the runner (binaries, and a signed image on the
-GitHub Container Registry) are made by pushing a `v*` tag, once
-`RELEASE_ENABLED` is set.
+Releases of the tool, the runner (binaries, and a signed image on the
+GitHub Container Registry) and the CI check's archives are made by pushing
+a `v*` tag, once `RELEASE_ENABLED` is set. From Stage 5 the same workflow
+can deploy an EU region after production
+([`deploy/runbooks/eu-region.md`](deploy/runbooks/eu-region.md)).
 
 Operations: [`docs/runbooks.md`](docs/runbooks.md),
 [`docs/deadline-day.md`](docs/deadline-day.md) and, for the App,
@@ -189,10 +216,11 @@ Operations: [`docs/runbooks.md`](docs/runbooks.md),
 
 ## Status
 
-[`docs/stage4.md`](docs/stage4.md) records what Stage 4 built, how it was
-verified, where it departs from the Stage 4 report and the starter code, and
-what still needs customers, the AWS accounts, model providers or people.
-[`docs/stage3.md`](docs/stage3.md) does the same for Stage 3,
+[`docs/stage5.md`](docs/stage5.md) records what Stage 5 built, how it was
+verified, where it departs from the Stage 5 report and the starter code, and
+what still needs a real GitLab, identity provider, second region, KVM host
+or auditor. [`docs/stage4.md`](docs/stage4.md) does the same for Stage 4,
+[`docs/stage3.md`](docs/stage3.md) for Stage 3,
 [`docs/stage2.md`](docs/stage2.md) for Stage 2, and
 [`docs/stage1.md`](docs/stage1.md) for Stage 1. [`docs/stage0.md`](docs/stage0.md)
 does the same for Stage 0.

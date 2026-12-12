@@ -194,3 +194,44 @@ After a merge, the worker checks the host the finding names an hour later,
 then daily for two weeks, from the published probe addresses. A record that
 ends as `gave-up` means the change was merged but the host never served it:
 usually not deployed. The board shows it; the customer decides.
+
+## GitLab connections (Stage 5)
+
+The GitLab page shows each connection's state and note. `failed` with
+"GitLab refused the token" means the token was revoked, expired or lacks
+the `api` scope: the customer makes a new one and connects again (the old
+connection can be removed). "cannot manage webhooks" means the token lacks
+the Maintainer role on some projects: scans still run on connect and on
+"Look again", but pushes there are not seen. Tokens expire; the page warns
+30 days ahead. Webhook deliveries that fail verification are answered 401
+and logged by GitLab on the project's webhook page; a 404 means the
+connection was removed.
+
+## Single sign-on (Stage 5)
+
+A tenant locked out by its own identity provider after enforcing single
+sign-on: confirm the request through the customer's contract contact,
+then run the migrate task with `sso enforce <tenant> off`. It is recorded
+in their evidence chain as an operator change. A person who signs in and
+sees "your e-mail address is not in a domain this organisation allows"
+needs the tenant's member to add the domain on the Access page.
+
+## Regions (Stage 5)
+
+With `PEER_HOSTS` set, the US answers 503 to webhooks for installations
+whose region is unknown, and GitHub records them as failed until the setup
+page records the region and the `region.redeliver` job asks for them
+again. Jobs that failed are in the worker's log (`job failed`,
+`kind=region.redeliver`). If the directory endpoint between regions
+refuses with 401, the two accounts' `directory-key` secrets differ; a 409
+means the other region already recorded the key in another region, which
+a person resolves (the first record stands by design).
+
+## Release matrices (Stage 5)
+
+A release with an alert on the Releases page has a signature that no
+trusted key verifies: a corrupted signature, or a key missing from the
+list the customer submitted. Strict consumers will refuse that release.
+The customer re-signs or adds the key; the matrix is recomputed on a new
+submission.
+

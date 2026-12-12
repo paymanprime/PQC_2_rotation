@@ -148,6 +148,8 @@ In the repository's settings:
    | `production` | `RUNNER_DOMAIN` | `runner.check.example.com` (Stage 3) |
    | `release` | `AWS_RELEASE_ROLE_ARN` | `release-signer` role ARN (production) |
    | repository | `RELEASE_ENABLED` | `true` once `keys/release-mldsa65.der` is committed |
+   | `staging`, `production` | `PEER_HOSTS` | Stage 5, optional: the other regions' app hosts as JSON, `{"eu":"eu.app.check.example.com"}`; unset for one region |
+   | repository | `EU_PRODUCTION` | Stage 5: `true` only once the EU account exists ([`eu-region.md`](../deploy/runbooks/eu-region.md)); the `eu-production` environment then holds the EU account's variables |
 
 3. **Actions, General:** allow GitHub Actions to create pull requests (the
    daily root store watch opens one when the store changes).
@@ -158,7 +160,8 @@ In the repository's settings:
    commits. With more than one engineer, require one review. From Stage 2
    also `lab`, `lab-matrix` and the two new `terraform` jobs (`stage2`,
    `lab`). From Stage 3 also `fuzz`, `helm` and `terraform (stage3)`.
-   From Stage 4 also `controls` and `terraform (stage4)`.
+   From Stage 4 also `controls` and `terraform (stage4)`. From Stage 5
+   also `terraform (stage5)`.
    The monthly rehearsal workflow opens pull requests with the new lab
    runs, which point 3 allows.
 
