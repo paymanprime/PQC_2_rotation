@@ -1,7 +1,8 @@
 #!/bin/sh
 # Release build, run by the release workflow on a version tag. Produces the
 # command-line tool for five platforms, the customer-side runner for Linux
-# (amd64 and arm64), an SBOM, SHA256SUMS over all of
+# (amd64 and arm64), autopilot-verify for CI (Linux amd64 and arm64), an
+# SBOM, SHA256SUMS over all of
 # them, an ML-DSA-65 signature over SHA256SUMS made by an AWS KMS key that
 # never leaves KMS, and a Sigstore bundle for SHA256SUMS tied to the release
 # workflow's identity.
@@ -20,6 +21,15 @@ done
 for arch in amd64 arm64; do
   CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -buildvcs=true \
     -ldflags "-s -w -X main.version=$VERSION" -o "dist/autopilot-runner-$VERSION-linux-$arch" ./cmd/runner
+done
+# autopilot-verify, the CI check (Stage 5), as the archives the GitHub
+# Action and the GitLab component download and check against SHA256SUMS.
+for arch in amd64 arm64; do
+  b=$(mktemp -d)
+  CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -buildvcs=true \
+    -ldflags "-s -w -X main.version=$VERSION" -o "$b/autopilot-verify" ./cmd/autopilot-verify
+  tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$b" -cf - autopilot-verify | gzip -n > "dist/autopilot-verify_${VERSION}_linux_$arch.tar.gz"
+  rm -rf "$b"
 done
 go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -main cmd/autopilot -json \
   -output "dist/autopilot-$VERSION-sbom.cdx.json" .

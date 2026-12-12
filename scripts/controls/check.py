@@ -185,8 +185,42 @@ def iam(r):
     return out
 
 
+REGION_RE = re.compile(r"\b(?:us|eu|ap|ca|sa|me|af|il|mx)-(?:north|south|east|west|central|northeast|southeast|northwest|southwest)-\d\b")
+DIR = None
+
+
+@check("RES-1", "C1.1", "Customer data stays in the tenant's region: no region written into the code, and each environment's state, region and region code agree")
+def residency(r):
+    out = []
+    for f in sorted(glob.glob(os.path.join(DIR, "*.tf"))):
+        text = open(f).read()
+        # The region variable's own default and allowed list are the only places a region may be named.
+        text = re.sub(r'variable "region" \{.*?\n\}', "", text, flags=re.S)
+        lines = [l for l in text.splitlines() if not l.strip().startswith("#")]
+        hits = sorted({m.group(0) for l in lines for m in REGION_RE.finditer(l.split(" # ")[0])})
+        part = sum(l.count("arn:aws:") for l in lines)
+        out.append((f"{os.path.basename(f)} region literals {','.join(hits) or 'none'}; partition literals {part}", not hits and not part, os.path.basename(f)))
+    # Every environment file (one that sets env; overlays such as
+    # validation.tfvars do not) names its region and region code, and its
+    # backend file keeps the state in that region.
+    for tv in sorted(glob.glob(os.path.join(DIR, "env", "*.tfvars"))):
+        text = open(tv).read()
+        if not re.search(r"^env\s*=", text, re.M):
+            continue
+        env = os.path.basename(tv)[:-len(".tfvars")]
+        vals = dict(re.findall(r'^(\w+)\s*=\s*"([^"]*)"', text, re.M))
+        hcl = os.path.join(DIR, "env", env + ".hcl")
+        state = dict(re.findall(r'^(\w+)\s*=\s*"([^"]*)"', open(hcl).read(), re.M)) if os.path.exists(hcl) else {}
+        region, code = vals.get("region", ""), vals.get("region_code", "")
+        ok = bool(region) and bool(code) and region.startswith(code + "-") and state.get("region") == region
+        out.append((f"env {env}: region {region or '?'} code {code or '?'} state {state.get('region', '?')}", ok, f"env/{env}.tfvars"))
+    return out
+
+
 def main():
+    global DIR
     d = sys.argv[1]
+    DIR = d
     r = load(d, sys.argv[sys.argv.index("--vars") + 1] if "--vars" in sys.argv else None)
     ex = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "exemptions.json")))
     results, failed = [], 0

@@ -10,11 +10,14 @@
 # Then, on the host (Session Manager), deploy/lab/README.md runs the matrix.
 # From Stage 3 the host also runs the monthly rollback rehearsal on its own
 # schedule (rehearsal, below), and keeps the runs in the rehearsal bucket.
+# From Stage 5 (S5.7) rehearsals run in Firecracker microVMs on a c8i host
+# with nested virtualization; lab_isolation = "gvisor" keeps the Stage 2-4
+# runtime for the cut-over weeks.
 
 terraform {
   required_version = ">= 1.11"
   required_providers {
-    aws = { source = "hashicorp/aws", version = "~> 6.73" }
+    aws = { source = "hashicorp/aws", version = "~> 6.73" } # nested virtualization needs >= 6.33
   }
   backend "s3" {
     region       = "us-east-1"
@@ -25,7 +28,7 @@ terraform {
 
 provider "aws" {
   region = "us-east-1"
-  default_tags { tags = { service = "autopilot-lab", stage = "3" } }
+  default_tags { tags = { service = "autopilot-lab", stage = "5" } }
 }
 
 variable "env" {
@@ -51,7 +54,21 @@ variable "lab_cidr" {
 
 variable "lab_instance_type" {
   type    = string
-  default = "c7i.large"
+  default = "c8i.large" # Stage 5: 8th-generation Intel, where nested virtualization is documented
+}
+
+variable "lab_isolation" {
+  type    = string
+  default = "microvm"
+  validation {
+    condition     = contains(["gvisor", "microvm"], var.lab_isolation)
+    error_message = "lab_isolation is gvisor or microvm."
+  }
+}
+
+variable "firecracker_release" {
+  type    = string
+  default = "v1.15.1" # pinned; microvm.CheckVersion refuses releases with known escapes
 }
 
 variable "gvisor_release" {
@@ -66,6 +83,8 @@ variable "repo_url" {
 }
 
 data "aws_caller_identity" "me" {}
+
+data "aws_partition" "this" {}
 
 data "aws_availability_zones" "up" { state = "available" }
 
@@ -125,7 +144,7 @@ resource "aws_iam_role" "lab_host" {
 
 resource "aws_iam_role_policy_attachment" "lab_ssm" {
   role       = aws_iam_role.lab_host.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+  policy_arn = "arn:${data.aws_partition.this.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
 resource "aws_iam_instance_profile" "lab_host" {
@@ -143,6 +162,11 @@ resource "aws_instance" "lab" {
   subnet_id              = aws_subnet.lab[0].id
   vpc_security_group_ids = [aws_security_group.lab_host.id]
   iam_instance_profile   = aws_iam_instance_profile.lab_host.name
+  # /dev/kvm inside the instance, for Firecracker. Changing it stops and
+  # starts the instance.
+  cpu_options {
+    nested_virtualization = var.lab_isolation == "microvm" ? "enabled" : "disabled"
+  }
   metadata_options {
     http_tokens                 = "required" # IMDSv2 only
     http_put_response_hop_limit = 1          # containers on the host cannot reach it
@@ -166,6 +190,18 @@ resource "aws_instance" "lab" {
       install -m 0755 "$f" /usr/local/bin/
     done
     /usr/local/bin/runsc install
+    if [ "${var.lab_isolation}" = microvm ]; then
+      fc=https://github.com/firecracker-microvm/firecracker/releases/download/${var.firecracker_release}
+      t=firecracker-${var.firecracker_release}-x86_64.tgz
+      curl -fsSLO "$fc/$t" && curl -fsSLO "$fc/$t.sha256.txt"
+      sha256sum -c "$t.sha256.txt"
+      tar -xzf "$t"
+      install -m 0755 release-${var.firecracker_release}-x86_64/firecracker-${var.firecracker_release}-x86_64 /usr/local/bin/firecracker
+      install -m 0755 release-${var.firecracker_release}-x86_64/jailer-${var.firecracker_release}-x86_64 /usr/local/bin/jailer
+      test -c /dev/kvm # fail the bootstrap, loudly, if nested virtualization is off
+      groupadd -r -g 10007 labvm && useradd -r -u 10007 -g labvm -s /sbin/nologin labvm
+      install -d -m 0750 -o root -g labvm /srv/jailer /var/lib/lab/jobs
+    fi
     systemctl enable --now docker
     usermod -aG docker ssm-user || true
     git clone --quiet ${var.repo_url} /opt/autopilot

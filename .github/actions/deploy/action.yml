@@ -32,8 +32,16 @@ inputs:
     description: Terraform state bucket of this account
     required: true
   var-files:
-    description: Space-separated tfvars files, relative to deploy/terraform/stage4
+    description: Space-separated tfvars files, relative to deploy/terraform/stage5
     required: true
+  aws-region:
+    description: The region this environment deploys to (Stage 5; its tfvars name the same)
+    required: false
+    default: us-east-1
+  peer-hosts:
+    description: 'The other regions'' app hosts as JSON, e.g. {"eu":"eu.app.example.com"}; empty for one region'
+    required: false
+    default: ""
   domain:
     required: true
   zone-id:
@@ -63,7 +71,7 @@ runs:
     - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
       with:
         role-to-assume: ${{ inputs.role }}
-        aws-region: us-east-1
+        aws-region: us-east-1 # the image registry's region; the rollout below uses inputs.aws-region
     - uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
       with:
         registries: ${{ inputs.registry-account }}
@@ -90,6 +98,9 @@ runs:
       env:
         STATE_BUCKET: ${{ inputs.state-bucket }}
         VAR_FILES: ${{ inputs.var-files }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        AWS_DEFAULT_REGION: ${{ inputs.aws-region }}
+        PEER_HOSTS: ${{ inputs.peer-hosts }}
         IMAGE: ${{ inputs.image }}
         ALERTS_IMAGE: ${{ inputs.alerts-image }}
         MIGRATE_IMAGE: ${{ inputs.migrate-image }}
@@ -106,6 +117,7 @@ runs:
         TF_VAR_abuse_email: ${{ inputs.abuse-email }}
         TF_VAR_fixtures_acme_email: ${{ inputs.fixtures-acme-email }}
       run: |
+        if [ -n "$PEER_HOSTS" ]; then export TF_VAR_peer_hosts="$PEER_HOSTS"; fi
         # shellcheck disable=SC2086 # VAR_FILES is a list
         ./scripts/rollout.sh $VAR_FILES
     - name: Smoke test

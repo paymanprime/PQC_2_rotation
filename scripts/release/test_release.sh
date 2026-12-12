@@ -9,6 +9,9 @@ w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 mkdir "$w/dist"
 (cd "$root" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.1.0" -o "$w/dist/autopilot-v0.1.0-linux-amd64" ./cmd/autopilot)
 (cd "$root" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.1.0" -o "$w/dist/autopilot-runner-v0.1.0-linux-amd64" ./cmd/runner)
+mkdir "$w/vb"
+(cd "$root" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.1.0" -o "$w/vb/autopilot-verify" ./cmd/autopilot-verify)
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$w/vb" -cf - autopilot-verify | gzip -n > "$w/dist/autopilot-verify_v0.1.0_linux_amd64.tar.gz"
 echo '{"bomFormat":"CycloneDX"}' > "$w/dist/autopilot-v0.1.0-sbom.cdx.json"
 (cd "$w/dist" && sha256sum autopilot-* > SHA256SUMS)
 python3 -I - "$w" <<'PY'
@@ -28,6 +31,12 @@ PY
 v() { key=$1; shift; python3 -I "$here/verify_release.py" "$w/$key" "$w/dist/SHA256SUMS" "$w/dist/SHA256SUMS.mldsa65" "$@"; }
 v release-mldsa65.der "$w"/dist/autopilot-v0.1.0-linux-amd64 "$w"/dist/autopilot-runner-v0.1.0-linux-amd64 "$w"/dist/autopilot-v0.1.0-sbom.cdx.json
 [ "$("$w"/dist/autopilot-runner-v0.1.0-linux-amd64 version)" = v0.1.0 ] || { echo "FAIL: the runner does not report its version"; exit 1; }
+# The CI check's archive, as the GitHub Action and the GitLab component use it.
+mkdir "$w/ci"
+(cd "$w/dist" && grep ' autopilot-verify_v0.1.0_linux_amd64.tar.gz$' SHA256SUMS | sed "s#  #  $w/dist/#" | sha256sum -c -) >/dev/null
+tar -xzf "$w/dist/autopilot-verify_v0.1.0_linux_amd64.tar.gz" -C "$w/ci" autopilot-verify
+[ "$("$w"/ci/autopilot-verify -version)" = v0.1.0 ] || { echo "FAIL: autopilot-verify archive"; exit 1; }
+echo "autopilot-verify archive checks and runs: ok"
 echo "runner reports its version: ok"
 if v other-mldsa65.der "$w"/dist/autopilot-v0.1.0-linux-amd64 >/dev/null; then echo "FAIL: wrong key accepted"; exit 1; fi
 echo "wrong key rejected: ok"

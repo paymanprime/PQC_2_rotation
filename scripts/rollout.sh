@@ -17,6 +17,10 @@
 #
 # Usage, from the repository root with AWS credentials for the account:
 #   scripts/rollout.sh env/staging.tfvars [more tfvars...]
+# The first file names the environment; its backend file (env/staging.hcl:
+# the state key and the state bucket's region) sits beside it. From Stage 5
+# an environment is also a region: env/eu-prod.tfvars deploys the EU, and
+# AWS_REGION must name the same region (the deploy action sets it).
 # Environment: STATE_BUCKET, IMAGE, ALERTS_IMAGE, MIGRATE_IMAGE, SWEEP_IMAGE,
 # APP_IMAGE, SCAN_IMAGE (all by digest), and any TF_VAR_* the variables need
 # (domain, zone_id, app_domain, github_app_id, github_client_id,
@@ -24,8 +28,12 @@
 set -eu
 : "${STATE_BUCKET:?}" "${IMAGE:?}" "${ALERTS_IMAGE:?}" "${MIGRATE_IMAGE:?}" "${SWEEP_IMAGE:?}" "${APP_IMAGE:?}" "${SCAN_IMAGE:?}"
 [ $# -ge 1 ] || { echo "usage: $0 VARFILE..." >&2; exit 2; }
-tf() { terraform -chdir=deploy/terraform/stage4 "$@"; }
-tf init -input=false -backend-config="bucket=$STATE_BUCKET" -backend-config="key=selfcheck/terraform.tfstate"
+tf() { terraform -chdir=deploy/terraform/stage5 "$@"; }
+backend="${1%.tfvars}.hcl"
+[ -f "deploy/terraform/stage5/$backend" ] || { echo "no backend file $backend beside $1" >&2; exit 2; }
+want=$(sed -n 's/^region *= *"\(.*\)"/\1/p' "deploy/terraform/stage5/$1")
+[ -z "$want" ] || [ "${AWS_REGION:-}" = "$want" ] || { echo "AWS_REGION is '${AWS_REGION:-}' but $1 deploys $want" >&2; exit 2; }
+tf init -input=false -reconfigure -backend-config="$backend" -backend-config="bucket=$STATE_BUCKET"
 varfiles=""
 for f in "$@"; do varfiles="$varfiles -var-file=$f"; done
 

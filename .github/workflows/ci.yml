@@ -57,7 +57,7 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: SBOM (CycloneDX)
         run: |
-          for c in selfcheck alerts migrate sweeptask autopilot app scantask; do
+          for c in selfcheck alerts migrate sweeptask autopilot app scantask autopilot-verify; do
             go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 app -main cmd/$c -json -output sbom-$c.json .
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -130,7 +130,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r scripts/ci/requirements.txt
-      - run: python3 -I scripts/controls/check.py deploy/terraform/stage4 --json controls.json
+      - run: python3 -I scripts/controls/check.py deploy/terraform/stage5 --json controls.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -158,6 +158,11 @@ jobs:
           - { pkg: ./internal/evidence, fn: FuzzCanonical }
           - { pkg: ./internal/pki, fn: FuzzPKIFiles }
           - { pkg: ./internal/planner, fn: FuzzApply }
+          # Stage 5: GitLab's webhook headers, the microVM result frames
+          # read back from a guest, and MTC inclusion proofs.
+          - { pkg: ./internal/gitlab, fn: FuzzWebhookHeaders }
+          - { pkg: ./internal/microvm, fn: FuzzReadResult }
+          - { pkg: ./internal/mtc, fn: FuzzParseProof }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,7 +229,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir: [org, bootstrap, images, stage0, stage1, stage2, stage3, stage4, lab]
+        dir: [org, bootstrap, images, stage0, stage1, stage2, stage3, stage4, stage5, lab]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

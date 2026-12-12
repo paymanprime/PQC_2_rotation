@@ -7,3 +7,9 @@ cryptography==50.0.1
 pyOpenSSL==26.5.1
 rfc8785==0.1.4
 python-hcl2==8.2.0
+# Stage 5: the release re-signing matrix compares with securesystemslib's
+# DSSE verifier, and the CI verifier's reports are checked against their
+# JSON schemas; the CI templates are read with PyYAML.
+securesystemslib==1.3.1
+jsonschema==4.26.0
+PyYAML==6.0.3
