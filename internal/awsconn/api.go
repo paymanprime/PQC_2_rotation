@@ -102,6 +102,18 @@ func (k KMSMLDSA) Sign(_ io.Reader, message []byte, opts crypto.SignerOpts) ([]b
 	return out.Signature, err
 }
 
+// SignMessage signs a whole message with context: the evidence head's
+// ML-DSA-65 signature (Stage 4). A canonical head is about 200 bytes.
+func (k KMSMLDSA) SignMessage(ctx context.Context, msg []byte) ([]byte, error) {
+	if len(msg) > MaxRawMessage {
+		return nil, fmt.Errorf("message of %d bytes: KMS signs at most %d bytes as RAW", len(msg), MaxRawMessage)
+	}
+	var out struct{ Signature []byte }
+	err := k.C.JSON(ctx, "kms", k.Region, "TrentService.Sign", map[string]any{
+		"KeyId": k.KeyID, "Message": msg, "MessageType": "RAW", "SigningAlgorithm": "ML_DSA_SHAKE_256"}, &out)
+	return out.Signature, err
+}
+
 // KMSPublicKey reads a KMS key's public key.
 func KMSPublicKey(ctx context.Context, c *Client, region, keyID string) (crypto.PublicKey, error) {
 	var out struct{ PublicKey []byte }

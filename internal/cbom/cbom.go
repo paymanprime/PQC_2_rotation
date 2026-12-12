@@ -138,6 +138,10 @@ var algorithms = map[string]alg{
 	"ecdh-sha2-nistp256":            {"key-agree", "", "secp256r1", 128, 0, []string{"keygen", "keyderive"}},
 	"ecdh-sha2-nistp384":            {"key-agree", "", "secp384r1", 192, 0, []string{"keygen", "keyderive"}},
 	"diffie-hellman-group16-sha512": {"key-agree", "4096", "", 140, 0, []string{"keygen", "keyderive"}},
+	// Stage 4: ML-DSA (FIPS 204), NIST categories 2, 3 and 5.
+	"ML-DSA-44": {"signature", "44", "", 128, 2, []string{"keygen", "sign", "verify"}},
+	"ML-DSA-65": {"signature", "65", "", 192, 3, []string{"keygen", "sign", "verify"}},
+	"ML-DSA-87": {"signature", "87", "", 256, 5, []string{"keygen", "sign", "verify"}},
 }
 
 // normal maps a collector's name for a group, method or key type to the
@@ -164,6 +168,12 @@ func normal(s string) string {
 				return k
 			}
 		}
+	case "ml-dsa-44", "mldsa44", "id-ml-dsa-44":
+		return "ML-DSA-44"
+	case "ml-dsa-65", "mldsa65", "id-ml-dsa-65":
+		return "ML-DSA-65"
+	case "ml-dsa-87", "mldsa87", "id-ml-dsa-87":
+		return "ML-DSA-87"
 	case "prime256v1", "secp256r1", "p-256":
 		return "P-256"
 	case "secp384r1", "p-384":
@@ -257,7 +267,10 @@ func Build(in Input) BOM {
 		}
 	}
 	for _, t := range in.Tokens {
-		name := map[string]string{"RSA": fmt.Sprintf("RSA-%d", t.Bits), "EC": fmt.Sprintf("ECDSA-P%d", t.Bits), "OKP": "Ed25519"}[t.Kty]
+		name := map[string]string{"RSA": fmt.Sprintf("RSA-%d", t.Bits), "EC": fmt.Sprintf("ECDSA-P%d", t.Bits), "OKP": "Ed25519", "AKP": t.Alg}[t.Kty]
+		if t.Kty == "AKP" {
+			t.Bits = 0 // ML-DSA has parameter sets, not key sizes
+		}
 		a := use(normal(name))
 		kr := hashRef("key", t.File, t.Kid)
 		b.Components = append(b.Components, Component{Type: "cryptographic-asset", BOMRef: kr, Name: "token signing key " + t.Kid,

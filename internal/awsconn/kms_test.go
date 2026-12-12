@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -72,5 +73,37 @@ func TestKMSRunnerCA(t *testing.T) {
 	pool.AddCert(ca)
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestKMSMLDSA signs an evidence head's bytes through the KMS client as a
+// RAW ML-DSA-65 message (the fake KMS holds a real key) and checks the
+// 3,309-byte signature with crypto/mldsa; a message over 4,096 bytes is
+// refused before any request.
+func TestKMSMLDSA(t *testing.T) {
+	fa := fakeaws.New()
+	defer fa.Close()
+	k, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	fa.MLDSAKeys["alias/evidence-mldsa"] = k
+	c := &Client{Creds: Credentials{AccessKeyID: "ASIAX", SecretAccessKey: "x"}, HTTP: fa.Client(), Endpoint: func(string, string) string { return fa.URL }}
+	s, err := KMSCASigner(context.Background(), c, "us-east-1", "alias/evidence-mldsa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ml := s.(KMSMLDSA)
+	head := []byte(`{"at":"2027-06-02T00:10:00Z","hash":"…","schema":"autopilot.evidence-head/1","seq":25,"tenant":"t-acme"}`)
+	sig, err := ml.SignMessage(context.Background(), head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sig) != 3309 || mldsa.Verify(ml.Pub, head, sig, nil) != nil {
+		t.Fatalf("signature of %d bytes does not verify", len(sig))
+	}
+	calls := len(fa.Calls)
+	if _, err := ml.SignMessage(context.Background(), make([]byte, MaxRawMessage+1)); err == nil {
+		t.Fatal("a message over 4,096 bytes was sent")
+	}
+	if len(fa.Calls) != calls {
+		t.Fatal("the over-long message reached KMS")
 	}
 }

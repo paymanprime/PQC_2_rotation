@@ -23,6 +23,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
@@ -46,6 +47,7 @@ type JWK struct {
 	Crv string `json:"crv,omitempty"`
 	X   string `json:"x,omitempty"`
 	Y   string `json:"y,omitempty"`
+	Pub string `json:"pub,omitempty"` // AKP (ML-DSA, RFC 9964): the raw public key, base64url
 }
 
 type JWKS struct {
@@ -65,6 +67,9 @@ func (k JWK) Bits() int {
 		return map[string]int{"P-256": 256, "P-384": 384, "P-521": 521}[k.Crv]
 	case "OKP":
 		return 255
+	case "AKP":
+		// ML-DSA has parameter sets, not key sizes: 44, 65 or 87.
+		return map[string]int{"ML-DSA-44": 44, "ML-DSA-65": 65, "ML-DSA-87": 87}[k.Alg]
 	}
 	return 0
 }
@@ -120,6 +125,8 @@ func judge(file string, k JWK) Finding {
 		f.Status, f.Reason = "weak", fmt.Sprintf("RSA key of %d bits: below 2048, breakable classically at feasible cost", f.Bits)
 	case k.Kty == "oct":
 		f.Status, f.Reason = "weak", "a symmetric key published in a key set: anyone who can read it can sign"
+	case k.Kty == "AKP" && strings.HasPrefix(k.Alg, "ML-DSA-"):
+		f.Status, f.Reason = "post-quantum", "ML-DSA key (RFC 9964 AKP key type)"
 	default:
 		f.Status, f.Reason = "quantum-vulnerable", "classical signature key; rotate on schedule, post-quantum tokens wait for Stage 4"
 	}
@@ -190,8 +197,20 @@ func PublicJWK(pub crypto.PublicKey, kid string) (JWK, error) {
 		p.X.FillBytes(x)
 		p.Y.FillBytes(y)
 		return JWK{Kty: "EC", Kid: kid, Use: "sig", Alg: alg, Crv: p.Curve.Params().Name, X: enc.EncodeToString(x), Y: enc.EncodeToString(y)}, nil
+	case *mldsa.PublicKey:
+		alg := map[mldsa.Parameters]string{mldsa.MLDSA44(): "ML-DSA-44", mldsa.MLDSA65(): "ML-DSA-65", mldsa.MLDSA87(): "ML-DSA-87"}[p.Parameters()]
+		return MLDSAJWK(alg, kid, p.Bytes())
 	}
 	return JWK{}, fmt.Errorf("unsupported key %T", pub)
+}
+
+// TokenBytes estimates a compact JWS's length for a signature algorithm:
+// the header and claims are about 300 bytes of JSON before encoding.
+func TokenBytes(alg string) int {
+	if n := SignatureChars(alg); n > 0 {
+		return base64.RawURLEncoding.EncodedLen(300) + 1 + n + 2
+	}
+	return 0
 }
 
 func (k JWK) public() (crypto.PublicKey, error) {
@@ -212,11 +231,19 @@ func (k JWK) public() (crypto.PublicKey, error) {
 			return nil, errors.New("bad EC key")
 		}
 		return &ecdsa.PublicKey{Curve: c, X: new(big.Int).SetBytes(x), Y: new(big.Int).SetBytes(y)}, nil
+	case "AKP":
+		params, ok := map[string]mldsa.Parameters{"ML-DSA-44": mldsa.MLDSA44(), "ML-DSA-65": mldsa.MLDSA65(), "ML-DSA-87": mldsa.MLDSA87()}[k.Alg]
+		raw, err := enc.DecodeString(k.Pub)
+		if !ok || err != nil {
+			return nil, errors.New("bad AKP key")
+		}
+		return mldsa.NewPublicKey(params, raw)
 	}
 	return nil, fmt.Errorf("unsupported kty %q", k.Kty)
 }
 
-// Verify checks a compact JWS (RS256 or ES256) against a key set by kid.
+// Verify checks a compact JWS (RS256, ES256 or ML-DSA) against a key set
+// by kid.
 // It is the reference verifier the lab compares library verifiers with.
 func Verify(token string, set JWKS) (map[string]any, error) {
 	parts := strings.Split(token, ".")
@@ -262,6 +289,12 @@ func Verify(token string, set JWKS) (map[string]any, error) {
 	case "ES256":
 		ep, ok := pub.(*ecdsa.PublicKey)
 		if !ok || len(sig) != 64 || !ecdsa.Verify(ep, d[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
+			return nil, errors.New("bad signature")
+		}
+	case "ML-DSA-44", "ML-DSA-65", "ML-DSA-87":
+		// Pure ML-DSA over the signing input itself, empty context (RFC 9964).
+		mp, ok := pub.(*mldsa.PublicKey)
+		if !ok || key.Kty != "AKP" || mldsa.Verify(mp, []byte(parts[0]+"."+parts[1]), sig, nil) != nil {
 			return nil, errors.New("bad signature")
 		}
 	default:

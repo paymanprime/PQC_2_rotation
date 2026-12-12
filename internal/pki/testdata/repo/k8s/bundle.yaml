@@ -1,0 +1,13 @@
+apiVersion: trust.cert-manager.io/v1alpha1
+kind: Bundle
+metadata:
+  name: corp-trust
+spec:
+  sources:
+    - useDefaultCAs: true
+    - secret:
+        name: corp-root-secret
+        key: ca.crt
+  target:
+    configMap:
+      key: bundle.pem
