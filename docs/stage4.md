@@ -220,7 +220,7 @@ token tests run, and fuzzes the three new targets.
 - `go vet ./...` and `go test -race -count=1 ./...` with a scratch
   PostgreSQL 16 (`PGTEST_REQUIRED=1`), as root so the lab tests ran with
   OpenSSL 3.0, Java 21, Node 22.23 (OpenSSL 3.5.9) and Python's
-  cryptography 50 (OpenSSL 4.0.2): 254 top-level tests and fuzz targets,
+  cryptography 50 (OpenSSL 4.0.2): 255 top-level tests and fuzz targets,
   all passing. Coverage: `pki` 83.9%, `planner` 86.1%, `evidence` 80.0%.
 - `TestMLDSARelyingParties`, `TestMLDSAFlightSizes`, `TestPlaybookOnGoTLS`
   and `TestGo127MLDSA`: the tables above.
