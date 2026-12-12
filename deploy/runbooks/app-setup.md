@@ -32,6 +32,12 @@ Each permission is used by a call the code makes, and the fake GitHub in
 `internal/fakegh` enforces the same table, so a call that needs more fails
 in tests first. Do not add permissions without changing that table.
 
+One permission is optional and left off by default: **Administration**,
+Read (to list a repository's deploy keys) or Read and write (to replace
+one, Stage 3). Without it the deploy-key pages say so and list nothing.
+Adding it later makes every installation approve the change, so decide
+before the first customer installs.
+
 Put the App ID and the client ID into the GitHub environment
 (`GITHUB_APP_ID`, `GITHUB_CLIENT_ID`) with `APP_DOMAIN`; the deploy
 workflow passes them to Terraform.

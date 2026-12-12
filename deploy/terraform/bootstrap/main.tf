@@ -2,12 +2,17 @@
 # provider, and the roles GitHub Actions assumes. Nothing here uses access
 # keys; CI gets short-lived credentials scoped to one repository environment.
 #
-# Run once in each workload account (production, staging, lab) by a person
-# with the break-glass permission set. State is local the first time; see
-# docs/bootstrap-aws.md for moving it into the bucket this creates.
+# Run once in each workload account (production, staging, lab; from Stage
+# 5 EU production, eu-prod, and from Stage 6 each dedicated cell, ded-<name>)
+# by a person with the break-glass permission set. State is local the first
+# time; see docs/bootstrap-aws.md for moving it into the bucket this creates.
 #
 #   terraform init
 #   terraform apply -var env=prod -var state_bucket=<name> -var image_role=true
+#   terraform apply -var env=eu-prod -var region=eu-central-1 -var state_bucket=<name>
+#
+# The state bucket is made in var.region: an EU deployment's state stays in
+# the EU (its env/eu-prod.hcl names eu-central-1, and RES-1 checks it).
 
 terraform {
   required_version = ">= 1.11"
@@ -17,16 +22,26 @@ terraform {
 }
 
 provider "aws" {
-  region = "us-east-1"
+  region = var.region
   default_tags { tags = { service = "selfcheck", purpose = "bootstrap" } }
 }
 
 variable "env" {
-  description = "prod, staging or lab: the GitHub environment this account deploys from"
+  description = "prod, staging, lab, eu-prod or ded-<name>: the account, and the GitHub environment it deploys from"
   type        = string
   validation {
-    condition     = contains(["prod", "staging", "lab"], var.env)
-    error_message = "env must be prod, staging or lab."
+    condition     = contains(["prod", "staging", "lab", "eu-prod"], var.env) || can(regex("^ded-[a-z0-9][a-z0-9-]{1,23}$", var.env))
+    error_message = "env must be prod, staging, lab, eu-prod or ded-<name>."
+  }
+}
+
+variable "region" {
+  description = "Where the account's state bucket is made: the region the account deploys to"
+  type        = string
+  default     = "us-east-1"
+  validation {
+    condition     = contains(["us-east-1", "eu-central-1"], var.region)
+    error_message = "Deployments exist in us-east-1 and eu-central-1 only."
   }
 }
 
@@ -47,8 +62,9 @@ variable "image_role" {
 }
 
 locals {
-  # GitHub environment names, which the OIDC subject carries.
-  gh_env = { prod = "production", staging = "staging", lab = "lab" }[var.env]
+  # GitHub environment names, which the OIDC subject carries. A dedicated
+  # cell's environment is named for the cell.
+  gh_env = lookup({ prod = "production", staging = "staging", lab = "lab", "eu-prod" = "eu-production" }, var.env, var.env)
   oidc   = "token.actions.githubusercontent.com"
 }
 

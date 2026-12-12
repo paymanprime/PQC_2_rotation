@@ -5,6 +5,12 @@
 #   terraform init -backend-config="bucket=<management state bucket>" -backend-config="key=org/terraform.tfstate"
 #   terraform apply -var 'account_emails={production="...",staging="...",lab="..."}'
 #
+# From Stage 5 an account may deploy to the EU: name it in account_regions
+# (e.g. account_emails adds eu-production and account_regions is
+# {eu-production="eu-central-1"}). It goes into its own organisational unit,
+# whose guardrail allows eu-central-1 instead of us-east-1. Dedicated cells
+# (Stage 6) are more accounts in account_emails, in either region.
+#
 # IAM Identity Center must be enabled once in the console first (it cannot be
 # enabled through the API); the permission sets below then attach to it.
 
@@ -28,6 +34,30 @@ variable "account_emails" {
   validation {
     condition     = alltrue([for k in ["production", "staging", "lab"] : contains(keys(var.account_emails), k)])
     error_message = "account_emails needs production, staging and lab."
+  }
+}
+
+variable "account_regions" {
+  description = "The region each workload account deploys to, by its key in account_emails; unlisted accounts use us-east-1"
+  type        = map(string)
+  default     = {}
+  validation {
+    condition     = alltrue([for r in values(var.account_regions) : contains(["us-east-1", "eu-central-1"], r)])
+    error_message = "Workload accounts deploy to us-east-1 or eu-central-1."
+  }
+}
+
+locals {
+  account_region = { for k, _ in var.account_emails : k => lookup(var.account_regions, k, "us-east-1") }
+  eu             = contains(values(local.account_region), "eu-central-1")
+  # The one-region guardrail, per region. An account outside us-east-1
+  # still pulls the service's images from the registry there, so it may
+  # read ECR in any region; nothing else.
+  scp = {
+    for r in ["us-east-1", "eu-central-1"] : r => templatefile("${path.module}/scp.json.tftpl", {
+      region         = r
+      registry_reads = r == "us-east-1" ? [] : ["ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]
+    })
   }
 }
 
@@ -56,11 +86,17 @@ resource "aws_organizations_organizational_unit" "workloads" {
   parent_id = aws_organizations_organization.this.roots[0].id
 }
 
+resource "aws_organizations_organizational_unit" "workloads_eu" {
+  count     = local.eu ? 1 : 0
+  name      = "workloads-eu"
+  parent_id = aws_organizations_organization.this.roots[0].id
+}
+
 resource "aws_organizations_account" "workload" {
-  for_each          = var.account_emails # production, staging, lab (empty until Stage 1)
+  for_each          = var.account_emails # production, staging, lab (empty until Stage 1); eu-production and cells later
   name              = each.key
   email             = each.value
-  parent_id         = aws_organizations_organizational_unit.workloads.id
+  parent_id         = local.account_region[each.key] == "eu-central-1" ? aws_organizations_organizational_unit.workloads_eu[0].id : aws_organizations_organizational_unit.workloads.id
   close_on_deletion = false
   lifecycle { prevent_destroy = true }
 }
@@ -68,12 +104,25 @@ resource "aws_organizations_account" "workload" {
 resource "aws_organizations_policy" "guardrails" {
   name    = "workload-guardrails"
   type    = "SERVICE_CONTROL_POLICY"
-  content = file("${path.module}/scp.json")
+  content = local.scp["us-east-1"]
 }
 
 resource "aws_organizations_policy_attachment" "workloads" {
   policy_id = aws_organizations_policy.guardrails.id
   target_id = aws_organizations_organizational_unit.workloads.id
+}
+
+resource "aws_organizations_policy" "guardrails_eu" {
+  count   = local.eu ? 1 : 0
+  name    = "workload-guardrails-eu"
+  type    = "SERVICE_CONTROL_POLICY"
+  content = local.scp["eu-central-1"]
+}
+
+resource "aws_organizations_policy_attachment" "workloads_eu" {
+  count     = local.eu ? 1 : 0
+  policy_id = aws_organizations_policy.guardrails_eu[0].id
+  target_id = aws_organizations_organizational_unit.workloads_eu[0].id
 }
 
 # --- Organisation trail -----------------------------------------------------------
@@ -163,9 +212,9 @@ locals {
   # Which permission sets each group gets in which account.
   grants = merge([
     for set, accounts in {
-      readonly   = ["production", "staging", "lab"]
+      readonly   = keys(var.account_emails) # every account, the EU and cells included
       engineer   = ["staging", "lab"]
-      breakglass = ["production", "staging", "lab"]
+      breakglass = keys(var.account_emails)
       } : merge([
         for acct in accounts : {
           for g in lookup(var.sso_assignments, set, []) : "${set}/${acct}/${g}" => { set = set, account = acct, group = g }

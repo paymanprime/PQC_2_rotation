@@ -1,7 +1,7 @@
 # Bringing up the EU region
 
 Only when a signed contract needs EU residency (milestone M10). The EU is
-a second, complete deployment of `deploy/terraform/stage5` with
+a second, complete deployment of `deploy/terraform/stage6` with
 `env/eu-prod.tfvars`: its own account, database, buckets, KMS keys,
 workers and logs. Nothing in it can address the US deployment's data.
 The only data the two exchange is the region directory: installation and
@@ -10,10 +10,18 @@ tenant IDs with a region name.
 In this order:
 
 1. **Account.** Create an AWS account for EU production under the
-   organisation (`deploy/terraform/org`), so its IAM, CloudTrail and billing
-   are separate. Apply `deploy/terraform/bootstrap` in it with the region
-   set to `eu-central-1`: the state bucket must be in the EU, because
-   `env/eu-prod.hcl` names `eu-central-1` and RES-1 checks they agree.
+   organisation: add `eu-production` to `account_emails` and
+   `{eu-production="eu-central-1"}` to `account_regions` in
+   `deploy/terraform/org` and apply. The account goes into the
+   `workloads-eu` unit, whose guardrail allows `eu-central-1` (and reading
+   the image registry in `us-east-1`). Apply `deploy/terraform/bootstrap`
+   in it with `-var env=eu-prod -var region=eu-central-1`: the state bucket
+   must be in the EU, because `env/eu-prod.hcl` names `eu-central-1` and
+   RES-1 checks they agree, and the deploy role it makes trusts only the
+   `eu-production` environment. Then add the account to
+   `pull_account_ids` in `deploy/terraform/images` and apply, so it can
+   pull the images.
+   **Before the first EU deploy, read the scan-image note below.**
 2. **GitHub environment.** Create the `eu-production` environment (required
    reviewers; deployments from `main` only) with the same variables as
    `production`, but this account's `AWS_DEPLOY_ROLE_ARN` and
@@ -47,9 +55,23 @@ In this order:
    page, and see: the held events redelivered (the US worker logs
    `redelivered held events`), the installation's tenant in the EU board
    only, `https://app.example.com/t/<tenant>/` redirected to the EU host,
-   `python3 -I scripts/controls/check.py deploy/terraform/stage5` green,
+   `python3 -I scripts/controls/check.py deploy/terraform/stage6` green,
    and the penetration-test scope updated to include the forwarder and
    `/internal/directory`.
+
+**Scan image in the EU (open).** The scan sandbox's VPC has no route out:
+its tasks pull their image through ECR interface endpoints in the
+deployment's own region, and its S3 endpoint admits only that region's
+image-layer bucket. The images are pushed to the registry in `us-east-1`
+only, so in `eu-central-1` scan tasks cannot start until the scan image is
+in an `eu-central-1` registry. Every other service runs in the main VPC
+and pulls across regions through its NAT gateways. The fix, not built yet:
+replicate the registry to `eu-central-1` (ECR replication, with a
+repository creation template carrying the pull policy), and have the
+deploy action use the replica's address for the same digest when
+`aws-region` is not `us-east-1`, after verifying the signature in
+`us-east-1`. The same applies to a dedicated cell in `eu-central-1`; a cell
+in `us-east-1` is not affected.
 
 Before the first EU customer, decide the four paths Terraform does not
 cover (Stage 5 report, Section 8.3): model providers (an EU processing

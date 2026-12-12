@@ -5,7 +5,7 @@
 # bootstrap:
 #
 #   terraform init -backend-config="bucket=<production state bucket>" -backend-config="key=images/terraform.tfstate"
-#   terraform apply -var staging_account_id=<id>
+#   terraform apply -var staging_account_id=<id> [-var 'pull_account_ids=["<eu or cell account id>"]']
 
 terraform {
   required_version = ">= 1.11"
@@ -30,6 +30,16 @@ variable "staging_account_id" {
   validation {
     condition     = can(regex("^[0-9]{12}$", var.staging_account_id))
     error_message = "staging_account_id must be a 12-digit account ID."
+  }
+}
+
+variable "pull_account_ids" {
+  description = "Other accounts that run the images: EU production (Stage 5) and each dedicated cell (Stage 6)"
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for a in var.pull_account_ids : can(regex("^[0-9]{12}$", a))])
+    error_message = "pull_account_ids are 12-digit account IDs."
   }
 }
 
@@ -90,9 +100,9 @@ resource "aws_ecr_repository_policy" "all" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Sid       = "StagingPulls"
+      Sid       = "StagingPulls" # and, from Stage 5, the EU and dedicated cells
       Effect    = "Allow"
-      Principal = { AWS = "arn:aws:iam::${var.staging_account_id}:root" }
+      Principal = { AWS = [for a in concat([var.staging_account_id], var.pull_account_ids) : "arn:aws:iam::${a}:root"] }
       Action    = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]
     }]
   })

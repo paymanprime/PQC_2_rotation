@@ -29,12 +29,12 @@
     {
       "Sid": "OneRegion",
       "Effect": "Deny",
-      "NotAction": [
+      "NotAction": ${jsonencode(concat([
         "iam:*", "organizations:*", "sts:*", "route53:*", "route53domains:*", "acm:*",
         "cloudfront:*", "wafv2:*", "support:*", "budgets:*", "ce:*", "health:*", "sso:*", "identitystore:*"
-      ],
+      ], registry_reads))},
       "Resource": "*",
-      "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["us-east-1"] } }
+      "Condition": { "StringNotEquals": { "aws:RequestedRegion": ["${region}"] } }
     }
   ]
 }

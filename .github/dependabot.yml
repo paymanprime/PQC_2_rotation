@@ -11,7 +11,7 @@ updates:
   # No gomod entry: the one Go dependency is copied under third_party and
   # updated by hand (third_party/README.md), so builds fetch nothing.
   - package-ecosystem: terraform
-    directories: ["/deploy/terraform/org", "/deploy/terraform/bootstrap", "/deploy/terraform/images", "/deploy/terraform/stage1"]
+    directories: ["/deploy/terraform/org", "/deploy/terraform/bootstrap", "/deploy/terraform/images", "/deploy/terraform/stage6", "/deploy/terraform/lab"]
     schedule: { interval: weekly }
   - package-ecosystem: pip
     directory: "/scripts/validate"

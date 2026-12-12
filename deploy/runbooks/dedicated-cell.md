@@ -16,9 +16,15 @@ In this order:
 1. **Name.** `ded-` and 2 to 25 lower-case letters, digits and hyphens,
    e.g. `ded-bigco`. The database, the app (`AUTOPILOT_REGION`) and
    Terraform all check the pattern; the name never changes.
-2. **Account.** Create an AWS account for the cell under the organisation
-   (`deploy/terraform/org`) and apply `deploy/terraform/bootstrap` in it,
-   in the cell's region (`us-east-1` or `eu-central-1`).
+2. **Account.** Create an AWS account for the cell under the organisation:
+   add `ded-<name>` to `account_emails` in `deploy/terraform/org` (and to
+   `account_regions` with `eu-central-1` for an EU cell) and apply. Apply
+   `deploy/terraform/bootstrap` in it with `-var env=ded-<name>` (and
+   `-var region=eu-central-1` for an EU cell): its deploy role trusts only
+   the `ded-<name>` GitHub environment. Add the account to
+   `pull_account_ids` in `deploy/terraform/images` and apply. An EU cell
+   also needs the scan image in an `eu-central-1` registry first (the
+   scan-image note in `eu-region.md`); a cell in `us-east-1` does not.
 3. **Environment files.** Copy `env/ded-bigco.tfvars` and `.hcl` to
    `env/ded-<name>.*` and change, together: `cell`, the state key
    (`selfcheck/ded-<name>/terraform.tfstate`), `region` and `region_code`

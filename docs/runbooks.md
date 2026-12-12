@@ -13,7 +13,7 @@ alert ledger, the outbox, shared limits and opt-outs; it has 7 days of
 backups and point-in-time recovery.
 
 Commands below that start with `scripts/` run from the repository root
-after `terraform init` in `deploy/terraform/stage5` (with
+after `terraform init` in `deploy/terraform/stage6` (with
 `-backend-config=env/<env>.hcl -backend-config="bucket=<state bucket>"`),
 with credentials for the account and `AWS_REGION` set to the
 environment's region.

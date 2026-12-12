@@ -1,12 +1,13 @@
 #!/bin/sh
 # Starts a deadline-day sweep by hand (the scheduled ones start themselves)
 # and waits for it to finish. Run from the repository root, after
-# "terraform init" in deploy/terraform/stage1, with credentials for the
-# account. The target list is s3://<sweep bucket>/targets.csv (tenant,host).
+# "terraform init" in deploy/terraform/stage6 for the environment
+# (-backend-config=env/<env>.hcl -backend-config="bucket=<state bucket>"),
+# with credentials for the account and AWS_REGION set to its region. The target list is s3://<sweep bucket>/targets.csv (tenant,host).
 #   scripts/sweep.sh [RUN_KIND]        default: manual
 set -eu
 kind=${1:-manual}
-tf() { terraform -chdir=deploy/terraform/stage1 output -raw "$1"; }
+tf() { terraform -chdir=deploy/terraform/stage6 output -raw "$1"; }
 cluster=$(tf cluster_name)
 task=$(aws ecs run-task --cluster "$cluster" --launch-type FARGATE --task-definition "$(tf sweep_task)" \
   --network-configuration "awsvpcConfiguration={subnets=[$(tf migrate_subnets)],securityGroups=[$(tf sweep_security_group)],assignPublicIp=DISABLED}" \

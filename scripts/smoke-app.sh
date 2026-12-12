@@ -2,7 +2,9 @@
 # Smoke test for the GitHub App after a deploy: it answers on its name,
 # shows the sign-in page with its security headers, sends sign-in to
 # GitHub with its client ID and a state, keeps tenant pages behind sign-in,
-# and refuses an unsigned webhook. It changes nothing.
+# and refuses an unsigned webhook; from Stage 6 it also checks that the
+# SCIM endpoint and the audit API refuse a request without a token. It
+# changes nothing.
 #
 #   scripts/smoke-app.sh https://app.example.com
 set -eu
@@ -31,4 +33,7 @@ code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$@"; }
 [ "$(code "$base/t/00000000-0000-0000-0000-000000000000/")" = 302 ] || fail "a tenant page answered without sign-in"
 [ "$(code -X POST -H 'X-GitHub-Event: ping' -H 'X-GitHub-Delivery: smoke' -d '{}' "$base/github/webhook")" = 401 ] ||
 	fail "an unsigned webhook was not refused"
+[ "$(code "$base/scim/v2/Users")" = 401 ] || fail "the SCIM endpoint answered without a token"
+[ "$(code "$base/api/v1/audit/events")" = 401 ] || fail "the audit API answered without a token"
+[ "$(code -H 'Authorization: Bearer apt_0000' "$base/api/v1/audit/events")" = 401 ] || fail "the audit API took an unknown token"
 echo "smoke-app: ok ($base)"

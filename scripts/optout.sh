@@ -3,13 +3,15 @@
 # task (the only one with the owner's credentials). The self-check applies a
 # change within a minute; adding a domain also stops alerts for its names.
 # Run from the repository root, after "terraform init" in
-# deploy/terraform/stage1, with credentials for the account.
+# deploy/terraform/stage6 for the environment
+# (-backend-config=env/<env>.hcl -backend-config="bucket=<state bucket>"),
+# with credentials for the account and AWS_REGION set to its region.
 #   scripts/optout.sh add example.com "owner asked by e-mail on 20 Jan, ticket 12"
 #   scripts/optout.sh remove example.com
 #   scripts/optout.sh list
 set -eu
 [ $# -ge 1 ] || { echo "usage: $0 add DOMAIN REASON | remove DOMAIN | list" >&2; exit 2; }
-tf() { terraform -chdir=deploy/terraform/stage1 output -raw "$1"; }
+tf() { terraform -chdir=deploy/terraform/stage6 output -raw "$1"; }
 cmd=$(python3 -I -c 'import json, sys; print(json.dumps(["optout"] + sys.argv[1:]))' "$@")
 cluster=$(tf cluster_name)
 task=$(aws ecs run-task --cluster "$cluster" --launch-type FARGATE --task-definition "$(tf migrate_task)" \

@@ -56,8 +56,11 @@ terraform apply \
 
 This creates the production, staging and lab accounts in a `workloads`
 organisational unit, attaches the service control policy
-(`org/scp.json`: stay in the organisation, keep the audit trail, no root
-user, no long-lived access keys, one region), turns on an organisation-wide
+(`org/scp.json.tftpl`: stay in the organisation, keep the audit trail, no root
+user, no long-lived access keys, one region: `us-east-1`, or `eu-central-1`
+for an account named in `account_regions`, which goes into its own
+`workloads-eu` unit and may still pull images from the registry in
+`us-east-1`), turns on an organisation-wide
 CloudTrail, and creates the `readonly`, `engineer` and `breakglass`
 permission sets. Group IDs are on each group's page in Identity Center.
 Note the account IDs it prints.
@@ -162,7 +165,7 @@ In the repository's settings:
    also `lab`, `lab-matrix` and the two new `terraform` jobs (`stage2`,
    `lab`). From Stage 3 also `fuzz`, `helm` and `terraform (stage3)`.
    From Stage 4 also `controls` and `terraform (stage4)`. From Stage 5
-   also `terraform (stage5)`.
+   also `terraform (stage5)`. From Stage 6 also `terraform (stage6)`.
    The monthly rehearsal workflow opens pull requests with the new lab
    runs, which point 3 allows.
 
@@ -185,7 +188,7 @@ through DNS and the load balancer comes up. Afterwards:
 - The GitHub App stays at no tasks until its secrets and key are in place:
   follow [`app-setup.md`](../deploy/runbooks/app-setup.md), then deploy
   again.
-- `terraform output` in `deploy/terraform/stage4` shows the egress
+- `terraform output` in `deploy/terraform/stage6` shows the egress
   addresses, the IPv6 prefix and the reverse name, which the about page also
   shows, and the sweep bucket.
 - SES starts in the sandbox: request production access
