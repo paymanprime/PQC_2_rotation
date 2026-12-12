@@ -112,6 +112,82 @@ Uninstalling the App deletes it 30 days later. To delete it now:
 once the installation is deleted. A purge does nothing if the App was
 installed again.
 
+From Stage 4 the purge also removes the tenant's evidence chain, through
+`purge_evidence`, the one way the services' role can delete evidence (it
+refuses while any installation of the tenant is live). Exports already in
+the evidence bucket are kept by Object Lock in governance mode: a person
+with `s3:BypassGovernanceRetention` deletes them, which CloudTrail records.
+
+    aws s3api list-object-versions --bucket autopilot-evidence-prod-<account> --prefix exports/<tenant>/
+    aws s3api delete-object --bucket ... --key exports/<tenant>/<file> --version-id <id> --bypass-governance-retention
+
+Record the request and the deletion in the tenant's support ticket: the
+audit trail shows who bypassed the lock, not why.
+
+## Evidence heads (Stage 4)
+
+At 00:10 UTC EventBridge Scheduler starts the worker task as
+`worker -once evidence-sign`. It signs each tenant's chain head with the
+ECDSA P-384 and ML-DSA-65 keys in KMS, checks both signatures against the
+public keys before storing the head, and exits non-zero if any tenant
+failed; failed tenants stay queued and the long-running worker retries
+them. The run's log lines are under the `worker` stream prefix.
+
+- **A day without heads**: look for the task in the cluster's stopped tasks
+  (the scheduler's role may lack `iam:PassRole` after a role rename) and
+  for `evidence heads signed` in the logs. Run it by hand with the same
+  override: `aws ecs run-task ... --overrides '{"containerOverrides":[{"name":"worker","command":["worker","-once","evidence-sign"]}]}'`.
+  A missed day is not a gap in the chain, only in the heads; the next
+  head covers every record.
+- **"the signed head does not verify with the recorded keys"**: the key
+  ARN in the task definition no longer names the key whose public key was
+  recorded, or KMS signed with another algorithm. Do not store heads by
+  hand. Check `EVIDENCE_P384_KEY` and `EVIDENCE_MLDSA_KEY` against
+  `terraform output evidence_keys`.
+- **Publishing the keys**: after the first apply, publish the SHA-256 of
+  each public key on the trust page. The board's Evidence page shows them;
+  from the command line:
+  `aws kms get-public-key --key-id <arn> --query PublicKey --output text | base64 -d | sha256sum`.
+  Check one head from a machine outside AWS: download an export from the
+  board, unpack it, run `python3 verify.py <directory>` and compare the
+  fingerprints it prints.
+- **Rotating a head key**: create a new key, change the ARN, deploy. Old
+  heads keep naming the key that signed them (`evidence_key` keeps every
+  public key), so old exports still verify. Publish the new fingerprint
+  before the first head it signs.
+
+## The planner (Stage 4)
+
+The planner is off for every tenant until a person of the tenant turns it
+on from the Evidence page (recorded in the chain with their login). It uses
+the providers named in `var.model_provider_a` and `_b`
+(`anthropic:MODEL` or `openai:MODEL[@https://host]`); put each key in its
+Secrets Manager secret (`autopilot/<env>/model-provider-a`, `-b`) before
+naming the model, since the task definition references the secret only
+once the model is named. Use only providers whose terms exclude training
+on customer data, and list them as subprocessors.
+
+- **Templates only on the board**: every provider refused more than half of
+  at least ten calls in seven days. Look at `planner_call` for the
+  provider's errors and refusals; the prompt version is in each row.
+- **A provider's key leaked**: rotate it at the provider, put the new key in
+  the secret, and redeploy the worker (secrets are read at task start).
+- **M8 counts**: attempts and first-attempt passes by provider and prompt
+  version are on the Evidence page, from the `planner.plan` records; merged
+  agent changes are counted from the changes labelled *Written by an
+  agent*. The two must agree: no agent change is offered without passing.
+
+## A PKI move looks stuck (Stage 4)
+
+The move's page names what its gate waits for. Step 2 clears per channel
+when a scan after the merge sees both anchors (push to the default branch,
+or a re-scan); a channel the repository cannot show needs a person to
+record what they checked. Step 3 needs an acceptance through the running
+process, recorded after the last distribution, for every relying party.
+Step 4 opens W + L + S after issuance switched (the switch pull request's
+merge, or the board's button). Nothing in a move changes a customer
+system except through a pull request they merge.
+
 ## Post-merge probes
 
 After a merge, the worker checks the host the finding names an hour later,

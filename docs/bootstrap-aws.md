@@ -158,6 +158,7 @@ In the repository's settings:
    commits. With more than one engineer, require one review. From Stage 2
    also `lab`, `lab-matrix` and the two new `terraform` jobs (`stage2`,
    `lab`). From Stage 3 also `fuzz`, `helm` and `terraform (stage3)`.
+   From Stage 4 also `controls` and `terraform (stage4)`.
    The monthly rehearsal workflow opens pull requests with the new lab
    runs, which point 3 allows.
 
@@ -180,7 +181,7 @@ through DNS and the load balancer comes up. Afterwards:
 - The GitHub App stays at no tasks until its secrets and key are in place:
   follow [`app-setup.md`](../deploy/runbooks/app-setup.md), then deploy
   again.
-- `terraform output` in `deploy/terraform/stage3` shows the egress
+- `terraform output` in `deploy/terraform/stage4` shows the egress
   addresses, the IPv6 prefix and the reverse name, which the about page also
   shows, and the sweep bucket.
 - SES starts in the sandbox: request production access

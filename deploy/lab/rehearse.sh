@@ -1,6 +1,6 @@
 #!/bin/sh
 # The monthly rollback rehearsal on the lab host (Stage 3, Section 12).
-# The EventBridge schedule in deploy/terraform/stage3 runs this through
+# The EventBridge schedule in deploy/terraform/lab runs this through
 # Session Manager on the first Tuesday of each month at 02:00 UTC:
 #
 #   rehearse.sh <checkout> <bucket>

@@ -4,7 +4,7 @@ The Classical-Crypto Triage and Rotation Autopilot, built stage by stage
 from the plans of December 2026. This repository holds the product's code,
 its infrastructure and its delivery pipeline.
 
-**Current stage: Stage 3, keys, tokens and staged rollout (version 1.5).**
+**Current stage: Stage 4, internal PKI, evidence and assurance (version 2).**
 Stage 1 was the certificate wedge: from 15 March 2027 Chrome stops trusting
 certificate chains that include a CA certificate with an ECDSA P-256 key,
 and Stage 1 gave design partners a command-line tool, e-mail alerts and
@@ -43,6 +43,28 @@ locks people out or breaks every client at once:
 - **V4** (downgrade resistance) in every lab run, a monthly rollback
   rehearsal, more server stacks, and a CycloneDX 1.6 CBOM per tenant.
 
+Stage 4 adds post-quantum signatures where a customer can deploy them now,
+a tamper-evident record of everything the product does, and assurance:
+
+- **Internal PKI** (`internal/pki`): collectors for AWS Private CA and Vault
+  in Terraform, cert-manager, step-ca, trust bundles and relying parties,
+  and a five-step move to a new root whose gates keep every valid
+  certificate accepted: each step a pull request, each gate cleared by a
+  re-scan or a recorded acceptance. ML-DSA where every relying party has
+  shown it can take it, P-384 as the interim otherwise; the ML-DSA lab
+  measures who can (`internal/lab`), Go 1.27 included.
+- **An evidence chain** (`internal/evidence`): every closed change,
+  rotation stage, canary decision, PKI step and planner attempt is a record
+  in one hash chain per tenant that PostgreSQL checks on insert and the
+  services cannot change; heads signed daily with ECDSA P-384 and
+  ML-DSA-65 in KMS; exports with a verifier anyone can run.
+- **The planner** (`internal/planner`): for a finding no template covers, a
+  model's one-file diff, offered only if it applies exactly and a re-scan
+  clears the finding, labelled *Written by an agent*; off until a tenant
+  turns it on.
+- **SOC 2 controls in code** (`internal/controls`, `scripts/controls`), an
+  audit trail kept 400 days under Object Lock, and ML-DSA tokens.
+
 ## Layout
 
 | Path | What |
@@ -52,7 +74,7 @@ locks people out or breaks every client at once:
 | `cmd/alerts` | The alerts service: re-checks, alerts, the outbox, retention |
 | `cmd/migrate` | Database migrations, the application role, opt-outs |
 | `cmd/sweeptask` | The scheduled deadline-day sweep |
-| `cmd/app` | The GitHub App: `app web` (webhooks, board), `app worker` (jobs) and `app runner-control` (the runners' endpoint) |
+| `cmd/app` | The GitHub App: `app web` (webhooks, board), `app worker` (jobs; `-once evidence-sign` is the daily head signing) and `app runner-control` (the runners' endpoint) |
 | `cmd/runner` | The customer-side runner: `enrol`, `run`, `version` |
 | `cmd/scantask` | The scan sandbox task: one archive in, one result out, through presigned links |
 | `cmd/labrun` | Runs the key-exchange templates in the lab and writes lab runs |
@@ -70,8 +92,10 @@ locks people out or breaks every client at once:
 | `internal/awsconn`, `fakeaws` | The AWS connector (and KMS, S3 log reads) and a fake AWS for tests |
 | `internal/runner`, `canary`, `logtap`, `rollout` | The runner and its control endpoint; the canary controller; log taps; rollout plans |
 | `internal/hostkey`, `tokenkey`, `deploykey`, `cbom` | Host-key, token-key and deploy-key rotation; the CBOM |
+| `internal/pki`, `evidence`, `planner`, `controls` | Stage 4: the PKI graph and playbook; canonical JSON, the hash chain, signed heads and exports; the model gateway and planner; the SOC 2 control catalogue |
+| `cmd/plannereval` | The planner's first-attempt pass rate on the evaluation suite, per provider |
 | `third_party/pq` | `github.com/lib/pq` v1.12.3, copied unchanged (see its README) |
-| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0`, `stage1`, `stage2`, `stage3` (the service now), `lab` (the lab account) |
+| `deploy/terraform/` | `org`, `bootstrap`, `images` (registries, release key), `stage0` to `stage3`, `stage4` (the service now), `lab` (the lab account) |
 | `deploy/lab`, `deploy/runbooks`, `deploy/helm` | The lab runner image and the monthly rehearsal; runbooks for the App's setup, key and operations; the runner's Helm chart |
 | `scripts/` | Rollout, smoke test, sweep, opt-outs, releases, root store and third-party checks, scratch PostgreSQL |
 | `docs/` | Bootstrap, runbooks, deadline day, launch checklist, notes on each stage |
@@ -90,7 +114,13 @@ eval "$(scripts/pgtest.sh start)"      # a scratch PostgreSQL; without it, datab
 go test -race -count=1 ./...
 scripts/pgtest.sh stop
 scripts/release/test_release.sh        # needs Python cryptography >= 50
+python3 -I scripts/controls/check.py deploy/terraform/stage4   # SOC 2 controls in code
 ```
+
+From Stage 4 the ML-DSA lab, evidence and token tests call real peers and
+skip, saying so, where one is missing: Python with the packages in
+`scripts/ci/requirements.txt` (cryptography with ML-DSA and OpenSSL 4.0,
+pyOpenSSL, rfc8785, python-hcl2), Node 22 and Java 21. CI installs them.
 
 The lab tests that start nginx, sshd, HAProxy and Apache need root and skip
 without it; CI runs them as root in the `lab` job. To record lab runs on
@@ -159,9 +189,10 @@ Operations: [`docs/runbooks.md`](docs/runbooks.md),
 
 ## Status
 
-[`docs/stage3.md`](docs/stage3.md) records what Stage 3 built, how it was
-verified, where it departs from the Stage 3 report and the starter code, and
-what still needs customers, the AWS accounts, the network or people.
-[`docs/stage2.md`](docs/stage2.md) does the same for Stage 2, and
+[`docs/stage4.md`](docs/stage4.md) records what Stage 4 built, how it was
+verified, where it departs from the Stage 4 report and the starter code, and
+what still needs customers, the AWS accounts, model providers or people.
+[`docs/stage3.md`](docs/stage3.md) does the same for Stage 3,
+[`docs/stage2.md`](docs/stage2.md) for Stage 2, and
 [`docs/stage1.md`](docs/stage1.md) for Stage 1. [`docs/stage0.md`](docs/stage0.md)
 does the same for Stage 0.

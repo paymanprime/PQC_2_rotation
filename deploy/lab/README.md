@@ -52,7 +52,7 @@ The twin's certificate is a public one, so the system roots verify it.
 A run stands behind its template for 35 days. The rehearsal makes new runs
 every month: `.github/workflows/rehearsal.yml` on the first Tuesday (it
 opens a pull request with the runs, `-prune -strict`), and the lab host on
-the same day through the EventBridge schedule in `deploy/terraform/stage3`,
+the same day through the EventBridge schedule in `deploy/terraform/lab`,
 which runs `deploy/lab/rehearse.sh` and keeps the runs under
 `/var/lib/autopilot/rehearsal/<date>/` and in the lab bucket. A template
 whose rehearsal fails is withdrawn when its failing run is merged; one

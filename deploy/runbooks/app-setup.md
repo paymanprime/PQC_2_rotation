@@ -73,6 +73,26 @@ certificate on a load balancer and expect it on the queue. Check that a scan
 task's network interface has no route out (VPC Reachability Analyzer) and
 that the sandbox's rejected-flows log stays empty.
 
+## 6. Stage 4: evidence keys and model providers
+
+The apply creates the two head-signing keys, the evidence bucket and the
+daily schedule; the worker reads the keys' public halves when it starts
+and refuses to start if a key is not the type its variable names.
+
+1. After the first apply, publish the SHA-256 of each public key on the
+   trust page (`terraform output evidence_keys` names the keys; the board's
+   Evidence page shows the fingerprints once a head is signed).
+2. The next morning, download an export from the board on a machine
+   outside AWS, unpack it, run `python3 verify.py <directory>` and compare
+   the fingerprints it prints with the published ones.
+3. For the planner: put each provider's API key in
+   `autopilot/<env>/model-provider-a` (and `-b`), then set
+   `model_provider_a = "anthropic:MODEL"` (or `openai:MODEL`, or
+   `openai:MODEL@https://host` for another compatible service) in the
+   environment's tfvars and deploy. With no provider named, the planner
+   says so on the board and nothing is sent anywhere. Measure the
+   providers first: `go run ./cmd/plannereval` with the same variables.
+
 ## Kill switches
 
 - Worker service to zero tasks: scanning and pull requests stop; webhooks
@@ -82,3 +102,5 @@ that the sandbox's rejected-flows log stays empty.
   fail and back off.
 - Suspend the App on GitHub (per installation, by the customer or by us):
   GitHub refuses its tokens; the App skips the installation's jobs.
+- The planner: clear `model_provider_a` and `_b` and deploy; no file goes to
+  a provider, and each tenant can turn it off from the Evidence page.
