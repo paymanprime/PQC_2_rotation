@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/paymanprime/rotation_pqc/internal/pgtest"
+	"github.com/paymanprime/rotation_pqc/internal/schema"
 )
 
 func TestCommands(t *testing.T) {
@@ -27,7 +28,8 @@ func TestCommands(t *testing.T) {
 	if out := do(0); !strings.Contains(out, "no pending migrations") || !strings.Contains(out, "role "+role) {
 		t.Fatalf("apply:\n%s", out)
 	}
-	if out := do(0, "status"); strings.Count(out, "applied") != 5 {
+	ms, _ := schema.Migrations()
+	if out := do(0, "status"); strings.Count(out, "applied") != len(ms) || !strings.Contains(out, "006_stage4  applied") {
 		t.Fatalf("status:\n%s", out)
 	}
 	do(0, "optout", "add", "example.net", "owner", "asked", "on", "20", "Jan")

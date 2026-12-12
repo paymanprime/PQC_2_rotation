@@ -138,6 +138,10 @@ func Apply(ctx context.Context, db *sql.DB) ([]string, error) {
 	return applied, nil
 }
 
+// AppendOnly are the tables the services may insert into but never
+// update or delete from.
+var AppendOnly = []string{"evidence_record", "evidence_head", "evidence_key", "evidence_export"}
+
 var roleRe = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 
 // SetAppRole creates the login role the services use, or resets its
@@ -181,6 +185,13 @@ func SetAppRole(ctx context.Context, db *sql.DB, role, password string) error {
 		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO `+role,
 		`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO `+role,
 	)
+	// The evidence chain is append-only for the services (Stage 4): they
+	// may add records, heads and keys, never change or remove them. The
+	// tables exist only once 006 has run, so each revoke is conditional.
+	for _, t := range AppendOnly {
+		stmts = append(stmts, `DO $$ BEGIN IF to_regclass('public.`+t+`') IS NOT NULL THEN
+			EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON `+t+` FROM `+role+`'; END IF; END $$`)
+	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
 			// The statement holding the verifier is not repeated in the error.

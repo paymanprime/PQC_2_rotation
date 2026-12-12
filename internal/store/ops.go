@@ -69,8 +69,16 @@ func (d *DB) PurgeTenant(ctx context.Context, tenant string) (bool, error) {
 		if live > 0 {
 			return nil // installed again: keep everything
 		}
+		// The evidence chain goes through its crossing point: the services
+		// may not delete records, and the function checks that every
+		// installation of the tenant is deleted.
+		if _, err := tx.ExecContext(ctx, `SELECT purge_evidence($1)`, tenant); err != nil {
+			return err
+		}
 		for _, q := range []string{
-			// Stage 3 first: canaries name changes, rotations and deploy
+			// Stage 4: graphs name repositories.
+			`DELETE FROM pki_graph`, `DELETE FROM pki_plan`, `DELETE FROM pki_readiness`, `DELETE FROM planner_setting`, `DELETE FROM planner_call`,
+			// Stage 3 next: canaries name changes, rotations and deploy
 			// keys name repositories.
 			`DELETE FROM canary_decision`, `DELETE FROM canary_window`, `DELETE FROM canary`,
 			`DELETE FROM rotation_client`, `DELETE FROM rotation`, `DELETE FROM deploy_key`,
@@ -178,16 +186,34 @@ type Evidence struct {
 	ClosedAt  *time.Time      `json:"closed_at,omitempty"`
 }
 
-// SaveEvidence writes or replaces the record for a change.
+// SaveEvidence writes or replaces the record for a change. When the
+// record is closed, its bundle also becomes a change.closed record in the
+// tenant's evidence chain, in the same transaction.
 func (d *DB) SaveEvidence(ctx context.Context, tenant string, e Evidence) error {
 	return d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
+		if e.ClosedAt != nil {
+			// The first record lists the bundles as they were before this one closed.
+			if err := ensureGenesis(ctx, tx, tenant, *e.ClosedAt); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO evidence (tenant_id, change_id, record, digest, probe_host, probes, outcome, closed_at)
 			VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, NULLIF($7, ''), $8)
 			ON CONFLICT (tenant_id, change_id) DO UPDATE SET record = EXCLUDED.record, digest = EXCLUDED.digest, probe_host = EXCLUDED.probe_host,
 			  probes = EXCLUDED.probes, outcome = EXCLUDED.outcome, closed_at = EXCLUDED.closed_at`,
 			tenant, e.ChangeID, string(e.Record), e.Digest, e.ProbeHost, e.Probes, e.Outcome, e.ClosedAt)
+		if err != nil || e.ClosedAt == nil {
+			return err
+		}
+		_, err = appendEvidence(ctx, tx, tenant, "change.closed", "change/"+e.ChangeID, *e.ClosedAt, ChangeClosedBody(e))
 		return err
 	})
+}
+
+// ChangeClosedBody is the chain record of a closed change: the Stage 1
+// bundle itself, with its digest.
+func ChangeClosedBody(e Evidence) map[string]any {
+	return map[string]any{"change": e.ChangeID, "digest": e.Digest, "outcome": e.Outcome, "probes": e.Probes, "bundle": e.Record}
 }
 
 // EvidenceFor returns the record of a change.

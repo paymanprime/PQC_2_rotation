@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -95,6 +96,13 @@ func (d *DB) UpdateRotation(ctx context.Context, tenant string, r Rotation, from
 	}
 	lb, _ := json.Marshal(ev)
 	return d.InTenant(ctx, tenant, func(tx *sql.Tx) error {
+		var oldState string
+		if err := tx.QueryRowContext(ctx, `SELECT state FROM rotation WHERE id = $1 AND stage = $2`, r.ID, fromStage).Scan(&oldState); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrConflict
+			}
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE rotation SET stage = $2, state = $3, plan = $4, log = log || $5::jsonb, updated_at = now()
 			WHERE id = $1 AND stage = $6`, r.ID, r.Stage, r.State, string(r.Plan), string(lb), fromStage)
 		if err != nil {
@@ -103,7 +111,19 @@ func (d *DB) UpdateRotation(ctx context.Context, tenant string, r Rotation, from
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrConflict
 		}
-		return nil
+		// A new stage, or a rotation that finished or stopped, is a record
+		// in the evidence chain.
+		if r.Stage == fromStage && (r.State == oldState || (r.State != "done" && r.State != "stopped")) {
+			return nil
+		}
+		at := time.Now()
+		if len(ev) > 0 && !ev[len(ev)-1].At.IsZero() {
+			at = ev[len(ev)-1].At
+		}
+		_, err = appendEvidence(ctx, tx, tenant, "rotation.stage", fmt.Sprintf("rotation/%s/stage/%d/%s", r.ID, r.Stage, r.State), at,
+			map[string]any{"rotation": r.ID, "kind": r.Kind, "repo_id": r.RepoID, "subject": r.Subject, "from_stage": fromStage,
+				"stage": r.Stage, "state": r.State, "plan": r.Plan, "events": ev})
+		return err
 	})
 }
 

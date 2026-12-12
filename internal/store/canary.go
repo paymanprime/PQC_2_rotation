@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -152,7 +153,17 @@ func (d *DB) AddCanaryDecision(ctx context.Context, tenant string, c CanaryDecis
 		}
 		k, _ := res.RowsAffected()
 		added = k == 1
-		return nil
+		if !added {
+			return nil
+		}
+		at := c.DecidedAt
+		if at.IsZero() {
+			at = time.Now()
+		}
+		_, err = appendEvidence(ctx, tx, tenant, "canary.decision", fmt.Sprintf("canary/%s/%d/%s", c.CanaryID, c.Step, c.Action), at,
+			map[string]any{"canary": c.CanaryID, "change": c.ChangeID, "step": c.Step, "action": c.Action, "reason": c.Reason,
+				"llr": c.LLR, "totals": c.Totals, "windows": c.Windows})
+		return err
 	})
 	return added, err
 }

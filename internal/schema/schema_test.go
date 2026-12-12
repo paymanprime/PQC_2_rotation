@@ -18,7 +18,7 @@ import (
 
 func TestMigrationsEmbedded(t *testing.T) {
 	ms, err := schema.Migrations()
-	want := []string{"001_init", "002_outbox", "003_app", "004_app_ops", "005_stage3"}
+	want := []string{"001_init", "002_outbox", "003_app", "004_app_ops", "005_stage3", "006_stage4"}
 	if err != nil || len(ms) != len(want) {
 		t.Fatalf("%v %+v", err, ms)
 	}
