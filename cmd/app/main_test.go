@@ -35,6 +35,31 @@ func TestLoad(t *testing.T) {
 	if _, err := Load("worker", func(k string) string { return worker[k] }); err == nil {
 		t.Fatal("a version that is not a date was accepted")
 	}
+	// Stage 4: evidence keys come in pairs; a model needs its key; -once
+	// takes one kind of work.
+	worker["GITHUB_API_VERSION"], worker["EVIDENCE_P384_KEY"] = "", "arn:p384"
+	if _, err := Load("worker", func(k string) string { return worker[k] }); err == nil || !strings.Contains(err.Error(), "go together") {
+		t.Fatalf("one evidence key: %v", err)
+	}
+	worker["EVIDENCE_MLDSA_KEY"], worker["MODEL_PROVIDER_A"] = "arn:mldsa", "anthropic:m"
+	if _, err := Load("worker", func(k string) string { return worker[k] }); err == nil || !strings.Contains(err.Error(), "no key") {
+		t.Fatalf("model without key: %v", err)
+	}
+	worker["MODEL_PROVIDER_A_KEY"] = "k"
+	if c, err := Load("worker", func(k string) string { return worker[k] }); err != nil || c.ModelA != "anthropic:m" || c.EvidenceMLDSAKey != "arn:mldsa" {
+		t.Fatal(c, err)
+	}
+	if once, err := onceArg("worker", []string{"-once", "evidence-sign"}); err != nil || once != "evidence-sign" {
+		t.Fatal(once, err)
+	}
+	for _, a := range [][]string{{"-once"}, {"-once", "scan.repo"}, {"extra"}} {
+		if _, err := onceArg("worker", a); err == nil {
+			t.Fatalf("%v accepted", a)
+		}
+	}
+	if _, err := onceArg("web", []string{"-once", "evidence-sign"}); err == nil {
+		t.Fatal("-once accepted by the web mode")
+	}
 	if _, err := Load("both", func(string) string { return "" }); err == nil {
 		t.Fatal("unknown mode")
 	}

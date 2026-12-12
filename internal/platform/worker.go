@@ -25,6 +25,31 @@ func (p *Platform) RunOnce(ctx context.Context, kinds []string) (bool, error) {
 	if err != nil || j == nil {
 		return false, err
 	}
+	if err := p.dispatch(ctx, j); err != nil {
+		if p.Log != nil {
+			p.Log.Warn("job failed", "id", j.ID, "kind", j.Kind, "err", err)
+		}
+		return true, p.DB.Retry(ctx, j, err)
+	}
+	return true, p.DB.Done(ctx, j.ID)
+}
+
+// run runs a claimed job and records the outcome; it returns the job's
+// own error, so a caller draining one kind can count failures.
+func (p *Platform) run(ctx context.Context, j *store.Job) error {
+	if err := p.dispatch(ctx, j); err != nil {
+		if p.Log != nil {
+			p.Log.Warn("job failed", "id", j.ID, "kind", j.Kind, "err", err)
+		}
+		if rerr := p.DB.Retry(ctx, j, err); rerr != nil {
+			return rerr
+		}
+		return err
+	}
+	return p.DB.Done(ctx, j.ID)
+}
+
+func (p *Platform) dispatch(ctx context.Context, j *store.Job) (err error) {
 	switch j.Kind {
 	case "scan.repo":
 		err = p.scanRepo(ctx, j)
@@ -44,16 +69,18 @@ func (p *Platform) RunOnce(ctx context.Context, kinds []string) (bool, error) {
 		err = p.rotationStage(ctx, j)
 	case "deploykey.replace":
 		err = p.deployKeyJob(ctx, j)
+	case "evidence.sign":
+		err = p.evidenceSign(ctx, j)
+	case "evidence.export":
+		err = p.evidenceExport(ctx, j)
+	case "pki.step":
+		err = p.pkiStep(ctx, j)
+	case "planner.plan":
+		err = p.plannerPlan(ctx, j)
 	default:
 		err = fmt.Errorf("no handler for %s", j.Kind)
 	}
-	if err != nil {
-		if p.Log != nil {
-			p.Log.Warn("job failed", "id", j.ID, "kind", j.Kind, "err", err)
-		}
-		return true, p.DB.Retry(ctx, j, err)
-	}
-	return true, p.DB.Done(ctx, j.ID)
+	return err
 }
 
 func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
@@ -73,46 +100,19 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 		}
 		return err
 	}
-	facts, err := p.DB.Facts(ctx, j.Tenant, sp.RepoID)
+	archive, ref, err := p.fetchArchive(ctx, j.Tenant, sp)
 	if err != nil {
 		return err
 	}
-	c := p.Broker.Client(ghapp.ScanScope(sp.Installation, sp.Repo))
-	ref := sp.Ref
-	if ref == "HEAD" {
-		var meta struct {
-			DefaultBranch string `json:"default_branch"`
-		}
-		if err := c.Do(ctx, http.MethodGet, "/repos/"+sp.Owner+"/"+sp.Repo, nil, &meta); err != nil {
-			return err
-		}
-		if err := p.DB.SetDefaultBranch(ctx, j.Tenant, sp.RepoID, meta.DefaultBranch); err != nil {
-			return err
-		}
-		var r struct {
-			Object struct{ SHA string } `json:"object"`
-		}
-		if err := c.Do(ctx, http.MethodGet, "/repos/"+sp.Owner+"/"+sp.Repo+"/git/ref/heads/"+meta.DefaultBranch, nil, &r); err != nil {
-			return err
-		}
-		ref = r.Object.SHA
-	}
-	// The worker holds the token and moves bytes; it never unpacks them.
-	rc, err := c.GetRaw(ctx, "/repos/"+sp.Owner+"/"+sp.Repo+"/tarball/"+ref, p.Archive+1)
+	in, err := p.scanInput(ctx, j.Tenant, sp.RepoID)
 	if err != nil {
 		return err
 	}
-	archive, err := io.ReadAll(rc)
-	rc.Close()
+	res, err := p.Sandbox.Scan(ctx, archive, in)
 	if err != nil {
 		return err
 	}
-	if int64(len(archive)) > p.Archive {
-		return fmt.Errorf("archive larger than %d bytes", p.Archive)
-	}
-	res, err := p.Sandbox.Scan(ctx, archive, scanjob.Input{Now: p.now(), Margin: p.Margin,
-		OpenSSL: kex.ParseOpenSSL(facts["openssl"]), SSH: kex.ParseOpenSSH(facts["openssh"]), Go: kex.ParseGoVersion(facts["go"])})
-	if err != nil {
+	if err := p.savePKI(ctx, j.Tenant, sp, ref, res.PKI); err != nil {
 		return err
 	}
 	var fs []store.Finding
@@ -183,6 +183,55 @@ func (p *Platform) scanRepo(ctx context.Context, j *store.Job) error {
 		}
 	}
 	return nil
+}
+
+// fetchArchive downloads a repository's tarball at a ref ("HEAD" is the
+// default branch's tip, which it also records). The worker holds the token
+// and moves bytes; it never unpacks them.
+func (p *Platform) fetchArchive(ctx context.Context, tenant string, sp scanPayload) ([]byte, string, error) {
+	c := p.Broker.Client(ghapp.ScanScope(sp.Installation, sp.Repo))
+	ref := sp.Ref
+	if ref == "HEAD" || ref == "" {
+		var meta struct {
+			DefaultBranch string `json:"default_branch"`
+		}
+		if err := c.Do(ctx, http.MethodGet, "/repos/"+sp.Owner+"/"+sp.Repo, nil, &meta); err != nil {
+			return nil, "", err
+		}
+		if err := p.DB.SetDefaultBranch(ctx, tenant, sp.RepoID, meta.DefaultBranch); err != nil {
+			return nil, "", err
+		}
+		var r struct {
+			Object struct{ SHA string } `json:"object"`
+		}
+		if err := c.Do(ctx, http.MethodGet, "/repos/"+sp.Owner+"/"+sp.Repo+"/git/ref/heads/"+meta.DefaultBranch, nil, &r); err != nil {
+			return nil, "", err
+		}
+		ref = r.Object.SHA
+	}
+	rc, err := c.GetRaw(ctx, "/repos/"+sp.Owner+"/"+sp.Repo+"/tarball/"+ref, p.Archive+1)
+	if err != nil {
+		return nil, "", err
+	}
+	archive, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(archive)) > p.Archive {
+		return nil, "", fmt.Errorf("archive larger than %d bytes", p.Archive)
+	}
+	return archive, ref, nil
+}
+
+// scanInput is what the scan is told about the repository's build.
+func (p *Platform) scanInput(ctx context.Context, tenant string, repo int64) (scanjob.Input, error) {
+	facts, err := p.DB.Facts(ctx, tenant, repo)
+	if err != nil {
+		return scanjob.Input{}, err
+	}
+	return scanjob.Input{Now: p.now(), Margin: p.Margin,
+		OpenSSL: kex.ParseOpenSSL(facts["openssl"]), SSH: kex.ParseOpenSSH(facts["openssh"]), Go: kex.ParseGoVersion(facts["go"])}, nil
 }
 
 func orDash(s string) string {
@@ -275,12 +324,22 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	}
 	req := ghapp.ChangeRequest{Owner: b.Repo.Owner, Repo: b.Repo.Repo, Branch: c.Branch, PriorCommit: c.CommitSHA,
 		Title: Title(b.Finding), Body: Body(b.Finding, c, b.Commands, b.Notes), CommitMessage: "autopilot: " + Title(b.Finding)}
+	if IsAgent(c.Template) {
+		// The build plan's rule: an agent's change is labelled as such and
+		// merged only by a person, after the same checks as a template's.
+		req.Title = AgentLabel + ": " + req.Title
+		req.CommitMessage = "autopilot (" + strings.ToLower(AgentLabel) + "): " + Title(b.Finding)
+		req.Labels = []string{AgentLabel}
+	}
 	for _, f := range b.Files {
 		req.Files = append(req.Files, ghapp.FileChange{Path: f.Path, BeforeSHA256: f.BeforeSHA256, After: f.After})
 	}
 	var results []verify.Result
 	json.Unmarshal(c.Results, &results)
 	check := &ghapp.CheckRun{Name: "Rotation Autopilot verification", Conclusion: "success", Title: "Offline checks pass"}
+	if IsAgent(c.Template) {
+		check.Title = "Agent change: scope and re-scan checks pass"
+	}
 	if c.LabRun != "" {
 		check.Title = "Offline checks and lab run " + c.LabRun + " pass"
 	}
@@ -312,6 +371,13 @@ func (p *Platform) openPR(ctx context.Context, j *store.Job) error {
 	}
 	return p.DB.ChangeOpened(ctx, j.Tenant, c.ID, o.CommitSHA, o.PR)
 }
+
+// AgentLabel marks a change written by the planner, in the pull request's
+// label, title and commit message.
+const AgentLabel = "Written by an agent"
+
+// IsAgent reports whether a change's template is the planner.
+func IsAgent(template string) bool { return strings.HasPrefix(template, "agent/") }
 
 // Title and Body compose the pull request. The body says why, what changes,
 // what was checked and what was not, and what to run after merging.

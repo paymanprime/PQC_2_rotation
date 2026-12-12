@@ -46,6 +46,14 @@ func (p *Platform) CBOM(ctx context.Context, tenant, name string) (cbom.BOM, err
 		case "tls", "ssh":
 			in.Kex = append(in.Kex, kex.Finding{ID: f.FID, Surface: f.Surface, Client: f.Client, File: file, Line: l.Line,
 				Subject: l.Subject, Rule: f.Rule, Current: f.Current, Target: f.Target, Status: kex.Status(f.Status)})
+		case "pki":
+			// A CA the repository configures: a certificate asset with the
+			// CA's key, when the repository says what it is.
+			if f.Current == "unknown" || f.Current == "" {
+				continue
+			}
+			in.Certs = append(in.Certs, queue.Item{Finding: collect.Finding{ID: f.FID, Client: "pki/" + f.Client, File: file, Line: l.Line,
+				Subject: l.Subject, KeyType: f.Current}, Status: f.Status, Target: f.Target})
 		case "token":
 			// Current is "RSA 2048 RS256", "EC 256 ES256" or "OKP 255".
 			t := tokenkey.Finding{File: file, Kid: strings.TrimPrefix(l.Subject, "kid "), Status: f.Status}

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +65,7 @@ type PR struct {
 	Title  string
 	Body   string
 	State  string
+	Labels []string
 }
 
 type CheckRun struct {
@@ -668,6 +670,23 @@ func (s *Server) repoAPI(w http.ResponseWriter, r *http.Request, t *tokenInfo) {
 		json.NewDecoder(r.Body).Decode(&req)
 		repo.Comments = append(repo.Comments, Comment{Number: n, Body: req.Body})
 		writeJSON(w, 201, map[string]any{"id": len(repo.Comments), "body": req.Body})
+	case strings.HasPrefix(rest, "issues/") && strings.HasSuffix(rest, "/labels") && m == "POST":
+		if t.perms["pull_requests"] != "write" && !need(w, t, "issues", "write") {
+			return
+		}
+		n, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(rest, "issues/"), "/labels"))
+		if n < 1 || n > len(repo.PRs) {
+			fail(w, 404, "Not Found")
+			return
+		}
+		var req struct{ Labels []string }
+		json.NewDecoder(r.Body).Decode(&req)
+		for _, l := range req.Labels {
+			if !slices.Contains(repo.PRs[n-1].Labels, l) {
+				repo.PRs[n-1].Labels = append(repo.PRs[n-1].Labels, l)
+			}
+		}
+		writeJSON(w, 200, repo.PRs[n-1].Labels)
 	case rest == "pulls" && m == "GET":
 		if !need(w, t, "pull_requests", "read") {
 			return

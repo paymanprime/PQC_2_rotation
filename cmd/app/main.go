@@ -1,11 +1,14 @@
-// Command app is the Stage 2 service. "app web" serves GitHub webhooks and
+// Command app is the platform service. "app web" serves GitHub webhooks and
 // the board; it holds database credentials and no AWS role. "app worker"
 // runs jobs; its task role may sign with the GitHub App key in KMS, assume
-// customer roles, start scan tasks and use the scan bucket.
+// customer roles, start scan tasks, use the scan bucket and, from Stage 4,
+// sign evidence heads and write exports. "app worker -once evidence-sign"
+// is the scheduler's daily run: it signs every tenant's head and exits.
 package main
 
 import (
 	"context"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -28,7 +31,9 @@ import (
 	"github.com/paymanprime/rotation_pqc/internal/chain/chromeroots"
 	"github.com/paymanprime/rotation_pqc/internal/ghapp"
 	"github.com/paymanprime/rotation_pqc/internal/labruns"
+	"github.com/paymanprime/rotation_pqc/internal/planner"
 	"github.com/paymanprime/rotation_pqc/internal/platform"
+	"github.com/paymanprime/rotation_pqc/internal/s3obj"
 	"github.com/paymanprime/rotation_pqc/internal/selfcheck"
 	"github.com/paymanprime/rotation_pqc/internal/store"
 	"github.com/paymanprime/rotation_pqc/internal/sweep"
@@ -59,6 +64,15 @@ type Config struct {
 	RunnerDomain   string // RUNNER_DOMAIN: the name runners connect to
 	RunnerListen   string // RUNNER_LISTEN: ":8443"
 	RunnerURL      string // RUNNER_URL: shown on the board, https://runner.example.com
+	// Stage 4, all optional so that the worker image can roll out before
+	// the infrastructure that uses them (report Section 11.3).
+	EvidenceBucket   string // EVIDENCE_BUCKET: exports, under Object Lock
+	EvidenceP384Key  string // EVIDENCE_P384_KEY: KMS ECC_NIST_P384 key for heads
+	EvidenceMLDSAKey string // EVIDENCE_MLDSA_KEY: KMS ML_DSA_65 key for heads
+	ModelA, ModelB   string // MODEL_PROVIDER_A/B: anthropic:MODEL or openai:MODEL[@https://host]
+	ModelAKey        string // MODEL_PROVIDER_A_KEY, from Secrets Manager
+	ModelBKey        string // MODEL_PROVIDER_B_KEY
+	Once             string // "worker -once evidence-sign": run one kind of work and exit
 }
 
 func list(s string) []string {
@@ -78,7 +92,9 @@ func Load(mode string, get func(string) string) (Config, error) {
 		Cluster: get("SCAN_CLUSTER"), TaskDefinition: get("SCAN_TASK_DEFINITION"), Subnets: list(get("SCAN_SUBNETS")),
 		SecurityGroups: list(get("SCAN_SECURITY_GROUPS")), Bucket: get("SCAN_BUCKET"), APIVersion: get("GITHUB_API_VERSION"),
 		Probe:       get("PROBE_AFTER_MERGE") != "0" && get("PROBE_AFTER_MERGE") != "false",
-		RunnerCAKey: get("RUNNER_CA_KMS_KEY"), RunnerDomain: get("RUNNER_DOMAIN"), RunnerListen: get("RUNNER_LISTEN"), RunnerURL: get("RUNNER_URL")}
+		RunnerCAKey: get("RUNNER_CA_KMS_KEY"), RunnerDomain: get("RUNNER_DOMAIN"), RunnerListen: get("RUNNER_LISTEN"), RunnerURL: get("RUNNER_URL"),
+		EvidenceBucket: get("EVIDENCE_BUCKET"), EvidenceP384Key: get("EVIDENCE_P384_KEY"), EvidenceMLDSAKey: get("EVIDENCE_MLDSA_KEY"),
+		ModelA: get("MODEL_PROVIDER_A"), ModelB: get("MODEL_PROVIDER_B"), ModelAKey: get("MODEL_PROVIDER_A_KEY"), ModelBKey: get("MODEL_PROVIDER_B_KEY")}
 	if c.RunnerListen == "" {
 		c.RunnerListen = ":8443"
 	}
@@ -101,6 +117,14 @@ func Load(mode string, get func(string) string) (Config, error) {
 		need["SCAN_CLUSTER"], need["SCAN_TASK_DEFINITION"], need["SCAN_BUCKET"] = c.Cluster, c.TaskDefinition, c.Bucket
 		if len(c.Subnets) == 0 || len(c.SecurityGroups) == 0 {
 			return c, errors.New("SCAN_SUBNETS and SCAN_SECURITY_GROUPS are required")
+		}
+		if (c.EvidenceP384Key == "") != (c.EvidenceMLDSAKey == "") {
+			return c, errors.New("EVIDENCE_P384_KEY and EVIDENCE_MLDSA_KEY go together: a head is signed with both or not at all")
+		}
+		for _, m := range [][2]string{{c.ModelA, c.ModelAKey}, {c.ModelB, c.ModelBKey}} {
+			if m[0] != "" && m[1] == "" {
+				return c, fmt.Errorf("model provider %q has no key", m[0])
+			}
 		}
 	case "runner-control":
 		// The runner endpoint: database and the CA key, nothing of GitHub's.
@@ -125,6 +149,9 @@ func main() {
 		mode = os.Args[1]
 	}
 	c, err := Load(mode, os.Getenv)
+	if err == nil {
+		c.Once, err = onceArg(mode, os.Args[2:])
+	}
 	if err != nil {
 		log.Error("config", "err", err)
 		os.Exit(2)
@@ -195,6 +222,19 @@ func main() {
 	p.Sandbox = &platform.Fargate{AWS: aws, Region: c.Region, Cluster: c.Cluster, TaskDefinition: c.TaskDefinition, Container: "scan",
 		Subnets: c.Subnets, SecurityGroups: c.SecurityGroups, Bucket: c.Bucket, HTTP: hc, Poll: 3 * time.Second, Timeout: 12 * time.Minute}
 	p.Blobs = &platform.S3Blobs{AWS: aws, Region: c.Region, Bucket: c.Bucket, HTTP: hc}
+	if err := stage4(ctx, p, c, aws, creds, hc, log); err != nil {
+		log.Error("stage 4 configuration", "err", err)
+		os.Exit(1)
+	}
+	if c.Once == "evidence-sign" {
+		// The scheduler's daily run: sign every tenant's head, then exit.
+		signed, failed, err := p.SignDay(ctx, time.Now())
+		log.Info("evidence heads signed", "signed", signed, "failed", failed, "err", err)
+		if err != nil || failed > 0 {
+			os.Exit(1)
+		}
+		return
+	}
 	kinds := platform.Kinds
 	log.Info("worker started", "kinds", kinds)
 	for ctx.Err() == nil {
@@ -209,4 +249,57 @@ func main() {
 			}
 		}
 	}
+}
+
+// onceArg reads "-once KIND" after the worker mode.
+func onceArg(mode string, args []string) (string, error) {
+	switch {
+	case len(args) == 0:
+		return "", nil
+	case mode == "worker" && len(args) == 2 && args[0] == "-once" && args[1] == "evidence-sign":
+		return args[1], nil
+	}
+	return "", fmt.Errorf("unexpected arguments %q: the worker takes -once evidence-sign", strings.Join(args, " "))
+}
+
+// stage4 wires the evidence keys and bucket and the model providers, where
+// configured.
+func stage4(ctx context.Context, p *platform.Platform, c Config, aws *awsconn.Client, creds awssig.Provider, hc *http.Client, log *slog.Logger) error {
+	if c.EvidenceP384Key != "" {
+		ec, err := awsconn.KMSCASigner(ctx, aws, c.Region, c.EvidenceP384Key)
+		if err != nil {
+			return fmt.Errorf("EVIDENCE_P384_KEY: %w", err)
+		}
+		ml, err := awsconn.KMSCASigner(ctx, aws, c.Region, c.EvidenceMLDSAKey)
+		if err != nil {
+			return fmt.Errorf("EVIDENCE_MLDSA_KEY: %w", err)
+		}
+		ecs, ok1 := ec.(awsconn.KMSECDSA)
+		mls, ok2 := ml.(awsconn.KMSMLDSA)
+		if !ok1 || !ok2 || mls.Pub.Parameters() != mldsa.MLDSA65() {
+			return errors.New("EVIDENCE_P384_KEY must be ECC_NIST_P384 and EVIDENCE_MLDSA_KEY ML_DSA_65")
+		}
+		p.Heads = &platform.HeadSigner{P384: ecs, MLDSA: mls, MLDSAPub: mls.Pub, P384Key: c.EvidenceP384Key, MLDSAKey: c.EvidenceMLDSAKey}
+	} else {
+		log.Warn("no evidence keys: heads are not signed until EVIDENCE_P384_KEY and EVIDENCE_MLDSA_KEY are set")
+	}
+	if c.EvidenceBucket != "" {
+		p.Exports = platform.LockedBucket{S3: &s3obj.Client{Creds: creds, Region: c.Region, HTTP: hc}, Bucket: c.EvidenceBucket}
+	}
+	g := &platform.Gateways{}
+	mc := &http.Client{Timeout: 90 * time.Second}
+	for _, m := range []struct{ label, spec, key string }{{"provider-a", c.ModelA, c.ModelAKey}, {"provider-b", c.ModelB, c.ModelBKey}} {
+		if m.spec == "" {
+			continue
+		}
+		pr, err := planner.ParseProvider(m.label, m.spec, m.key, mc)
+		if err != nil {
+			return err
+		}
+		g.Providers = append(g.Providers, pr)
+	}
+	if len(g.Providers) > 0 {
+		p.Planner = g
+	}
+	return nil
 }

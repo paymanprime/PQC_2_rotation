@@ -79,6 +79,10 @@ type Platform struct {
 	Scanner string // ARN of our role that assumes customer roles, named in their trust policy
 	Prober  Prober // the post-merge check; nil leaves evidence open with the offline checks only
 	Labs    Labs   // lab runs that stand behind key-exchange templates
+	// Stage 4.
+	Heads   *HeadSigner // the evidence head keys; the worker only
+	Exports ExportStore // the evidence bucket
+	Planner *Gateways   // the model providers; nil when none is configured
 }
 
 // Schedules. Recurring work is a chain of jobs, each queuing the next.
@@ -92,7 +96,8 @@ const (
 
 // Kinds are the job kinds the worker runs.
 var Kinds = []string{"scan.repo", "scan.cloud", "pr.open", "evidence.close", "probe.endpoint", "tenant.purge",
-	"canary.window", "rotation.stage", "deploykey.replace"}
+	"canary.window", "rotation.stage", "deploykey.replace",
+	"evidence.sign", "evidence.export", "pki.step", "planner.plan"}
 
 func (p *Platform) now() time.Time {
 	if p.Now != nil {
@@ -221,6 +226,9 @@ func (p *Platform) OnEvent(ctx context.Context, e ghapp.Event) error {
 		}
 		if strings.HasPrefix(ev.PullRequest.Head.Ref, "autopilot/rotation-") {
 			return p.rotationMerged(ctx, t, ev.PullRequest.Head.Ref, ev.PullRequest.Merged)
+		}
+		if strings.HasPrefix(ev.PullRequest.Head.Ref, "autopilot/pki-") {
+			return p.pkiMerged(ctx, t, ev.PullRequest.Head.Ref, ev.PullRequest.Merged)
 		}
 		if !ev.PullRequest.Merged {
 			// Closed without merging: the finding stays on the queue and the

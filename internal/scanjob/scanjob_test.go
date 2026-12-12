@@ -102,3 +102,61 @@ func TestRun(t *testing.T) {
 		t.Logf("problems: %v", res.Problems)
 	}
 }
+
+// TestPKIAndOverrides covers Stage 4's additions to the scan: the PKI
+// graph and its findings, a file overridden before scanning (the planner's
+// re-scan) and a file returned after it (the planner's input). Paths that
+// leave the tree, name a link or name nothing are refused.
+func TestPKIAndOverrides(t *testing.T) {
+	a := Archive(t, map[string]string{"": "../pki/testdata/repo"})
+	in := Input{Now: time.Date(2027, 5, 1, 0, 0, 0, 0, time.UTC), Margin: 7 * 24 * time.Hour}
+	res, err := Run(bytes.NewReader(a), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PKI == nil || len(res.PKI.Issuers) == 0 || len(res.PKI.Channels) == 0 {
+		t.Fatalf("no PKI graph: %+v", res.PKI)
+	}
+	status := map[string]string{}
+	for _, f := range res.Findings {
+		if f.Surface == "pki" {
+			status[f.Subject] = f.Status + " " + f.Current + " -> " + f.Target
+		}
+	}
+	t.Logf("pki findings: %v", status)
+	if !strings.HasPrefix(status["aws_acmpca_certificate_authority.issuing"], "quantum-vulnerable P-256 -> P-384 (interim)") ||
+		!strings.HasPrefix(status["step-ca:step/ca.json"], "unknown") || status["vault_pki_secret_backend_role.svc"] != "" {
+		t.Fatalf("pki findings: %v", status)
+	}
+
+	// The planner's round: read a file, change it, scan again.
+	in.Extract = []string{"infra/pca.tf", "nope.tf", "../etc/passwd"}
+	res, err = Run(bytes.NewReader(a), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := res.Extracted["infra/pca.tf"]
+	if !strings.Contains(src, "EC_prime256v1") || len(res.Extracted) != 1 || len(res.Problems) != 2 {
+		t.Fatalf("extracted %d files, problems %v", len(res.Extracted), res.Problems)
+	}
+	in.Extract = []string{"infra/pca.tf"}
+	in.Overrides = map[string]string{"infra/pca.tf": strings.ReplaceAll(src, "EC_prime256v1", "EC_secp384r1")}
+	res, err = Run(bytes.NewReader(a), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Extracted["infra/pca.tf"], "EC_secp384r1") {
+		t.Fatal("the override was not scanned")
+	}
+	for _, f := range res.Findings {
+		if f.Subject == "aws_acmpca_certificate_authority.issuing" && f.Current != "P-384" {
+			t.Fatalf("after the override the issuer is %s", f.Current)
+		}
+	}
+	for _, bad := range []string{"../x", "/etc/passwd", "infra/../infra/pca.tf", "missing.tf", "infra"} {
+		in.Overrides = map[string]string{bad: "x"}
+		if _, err := Run(bytes.NewReader(a), in); err == nil {
+			t.Errorf("override %q accepted", bad)
+		}
+	}
+}

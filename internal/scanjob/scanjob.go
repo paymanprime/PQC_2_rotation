@@ -3,18 +3,23 @@
 // credentials and no route to the internet; it receives the archive and
 // returns its result through short-lived storage links. File contents leave
 // it only as the new content of files it proposes to change, which go into
-// the customer's own pull request; stored diffs are redacted.
+// the customer's own pull request, and as the one file a person asked the
+// planner to fix (Input.Extract), which goes to the model gateway redacted;
+// stored diffs are redacted.
 package scanjob
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,6 +27,7 @@ import (
 	"github.com/paymanprime/rotation_pqc/internal/collect"
 	"github.com/paymanprime/rotation_pqc/internal/fetch"
 	"github.com/paymanprime/rotation_pqc/internal/kex"
+	"github.com/paymanprime/rotation_pqc/internal/pki"
 	"github.com/paymanprime/rotation_pqc/internal/queue"
 	"github.com/paymanprime/rotation_pqc/internal/redact"
 	"github.com/paymanprime/rotation_pqc/internal/template"
@@ -38,7 +44,21 @@ type Input struct {
 	SSH     kex.SSHVersion
 	Go      [2]int // the Go toolchain that builds the code, when a person told us
 	Limits  fetch.Limits
+	// Overrides replaces existing files after extraction: the planner's
+	// re-scan of an agent's edit. Paths are relative and must name regular
+	// files the archive already has.
+	Overrides map[string]string `json:"overrides,omitempty"`
+	// Extract names files whose contents the result returns (as scanned,
+	// after overrides), at most MaxExtract bytes each: the planner reads the
+	// finding's file this way, so the worker never unpacks an archive.
+	Extract []string `json:"extract,omitempty"`
 }
+
+// MaxExtract bounds a file the scan returns; MaxOverride one it accepts.
+const (
+	MaxExtract  = 256 << 10
+	MaxOverride = 256 << 10
+)
 
 type Finding struct {
 	FID     string     `json:"fid"`
@@ -77,10 +97,12 @@ type Change struct {
 }
 
 type Result struct {
-	Archive  fetch.Report `json:"archive"`
-	Findings []Finding    `json:"findings"`
-	Changes  []Change     `json:"changes"`
-	Problems []string     `json:"problems,omitempty"`
+	Archive   fetch.Report      `json:"archive"`
+	Findings  []Finding         `json:"findings"`
+	Changes   []Change          `json:"changes"`
+	Problems  []string          `json:"problems,omitempty"`
+	PKI       *pki.Graph        `json:"pki,omitempty"`       // the internal PKI the repository describes, if any
+	Extracted map[string]string `json:"extracted,omitempty"` // the files Input.Extract named
 }
 
 // MaxResultBytes bounds what a sandbox may return.
@@ -109,7 +131,72 @@ func Run(archive io.Reader, in Input) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	return res, scanDir(dir, in, &res)
+	for _, p := range sortedKeys(in.Overrides) {
+		f, err := regular(dir, p)
+		if err != nil {
+			return res, fmt.Errorf("override %q: %w", p, err)
+		}
+		if len(in.Overrides[p]) > MaxOverride {
+			return res, fmt.Errorf("override %q: larger than %d bytes", p, MaxOverride)
+		}
+		if err := os.WriteFile(f, []byte(in.Overrides[p]), 0o644); err != nil {
+			return res, err
+		}
+	}
+	if err := scanDir(dir, in, &res); err != nil {
+		return res, err
+	}
+	for _, p := range in.Extract {
+		f, err := regular(dir, p)
+		if err != nil {
+			res.Problems = append(res.Problems, fmt.Sprintf("extract %q: %v", p, err))
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil || len(b) > MaxExtract {
+			res.Problems = append(res.Problems, fmt.Sprintf("extract %q: unreadable or larger than %d bytes", p, MaxExtract))
+			continue
+		}
+		if res.Extracted == nil {
+			res.Extracted = map[string]string{}
+		}
+		res.Extracted[p] = string(b)
+	}
+	return res, nil
+}
+
+// regular resolves a relative path to a regular file inside dir. Links are
+// refused, as the extractor refuses them, so nothing outside dir is read or
+// written.
+func regular(dir, p string) (string, error) {
+	if p == "" || path.Clean(p) != p || path.IsAbs(p) || p == ".." || strings.HasPrefix(p, "../") || strings.Contains(p, "\\") {
+		return "", errors.New("not a clean relative path")
+	}
+	f := filepath.Join(dir, filepath.FromSlash(p))
+	cur := dir
+	for _, part := range strings.Split(p, "/") {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return "", errors.New("no such file in the archive")
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("a link")
+		}
+	}
+	if fi, _ := os.Lstat(f); !fi.Mode().IsRegular() {
+		return "", errors.New("not a regular file")
+	}
+	return f, nil
+}
+
+func sortedKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ScanDir runs every collector, template and offline check on an
@@ -125,7 +212,44 @@ func scanDir(dir string, in Input, res *Result) error {
 	}
 	keyExchange(dir, in, res)
 	tokenKeys(dir, res)
+	pkiGraph(dir, res)
 	return nil
+}
+
+// pkiGraph collects the internal PKI the repository describes (S4.1). A CA
+// whose key is not post-quantum is a finding; the move itself is a
+// playbook the board starts, not a pull request from the scan.
+func pkiGraph(dir string, res *Result) {
+	g := pki.Collect(dir)
+	if len(g.Issuers)+len(g.Anchors)+len(g.Channels)+len(g.Workloads) == 0 {
+		return
+	}
+	res.PKI = &g
+	d := pki.Choose(g)
+	for _, is := range g.Issuers {
+		target := d.Alg
+		switch {
+		case d.Interim && (is.KeyAlg == "P-384" || is.KeyAlg == "P-521"):
+			target = "ML-DSA, when the blockers clear"
+		case d.Interim:
+			target += " (interim)"
+		}
+		if is.Kind == "vault-role" {
+			continue // a role issues from a mount; the mount is the CA
+		}
+		f := Finding{FID: "pki:" + is.ID, Surface: "pki", Rule: "pki.ca.quantum-vulnerable", Client: is.Kind, File: is.File, Line: is.Line,
+			Subject: is.ID, Current: is.KeyAlg, Target: target, Status: "quantum-vulnerable",
+			Reason: "a CA signing with " + is.KeyAlg + " can be forged once a quantum computer can break it; the playbook moves its relying parties to a new hierarchy without rejecting a valid certificate",
+			Check:  "Start a move from the PKI page: " + d.Reason + "."}
+		switch {
+		case pki.QuantumSafe(is.KeyAlg):
+			f.Rule, f.Status, f.Reason = "pki.ca.post-quantum", "compliant", "the CA's key is ML-DSA"
+		case is.KeyAlg == "unknown" || is.KeyAlg == "n/a" || is.KeyAlg == "":
+			f.Rule, f.Status, f.Current = "pki.ca.key-unknown", "unknown", "unknown"
+			f.Reason = "the CA's key is not in the repository (a secret, a key store or an HSM); the board asks for its certificate when a move starts"
+		}
+		res.Findings = append(res.Findings, f)
+	}
 }
 
 // tokenKeys reports the token-signing keys published in JSON Web Key Sets:
@@ -149,8 +273,12 @@ func tokenKeys(dir string, res *Result) {
 		if kid == "" {
 			kid = "(no kid)"
 		}
+		status := f.Status
+		if status == "post-quantum" {
+			status = "compliant" // an ML-DSA key (AKP): nothing to do; it stays in the inventory and the CBOM
+		}
 		res.Findings = append(res.Findings, Finding{FID: "token:" + f.File + ":" + kid, Surface: "token", Rule: "token.key." + f.Status,
-			Client: "jwks", File: f.File, Line: line, Subject: "kid " + kid, Current: cur, Status: f.Status, Reason: f.Reason,
+			Client: "jwks", File: f.File, Line: line, Subject: "kid " + kid, Current: cur, Status: status, Reason: f.Reason,
 			Check: "Rotate it from the Rollouts page: the schedule publishes the new key, switches signers at t0 + C and removes the old key at t1 + W + L + S."})
 	}
 }

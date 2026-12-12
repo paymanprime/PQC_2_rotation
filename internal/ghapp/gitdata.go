@@ -40,6 +40,7 @@ type ChangeRequest struct {
 	CommitMessage string
 	Files         []FileChange
 	Check         *CheckRun
+	Labels        []string // added to the pull request (an agent's change is labelled so)
 	// PriorCommit is the commit this app last put on Branch, if any. The
 	// branch is moved only if it still points there, so a person's commits
 	// on the branch are never overwritten.
@@ -236,6 +237,12 @@ func OpenChange(ctx context.Context, c *Client, req ChangeRequest) (Opened, erro
 		out.PR, out.PRCreated = pr.Number, true
 	}
 
+	if len(req.Labels) > 0 {
+		// Labels go through the issues API; pull_requests write suffices on a pull request.
+		if err := c.Do(ctx, http.MethodPost, fmt.Sprintf("%s/issues/%d/labels", repo, out.PR), map[string]any{"labels": req.Labels}, nil); err != nil {
+			return out, err
+		}
+	}
 	if req.Check != nil {
 		var run struct {
 			ID int64 `json:"id"`

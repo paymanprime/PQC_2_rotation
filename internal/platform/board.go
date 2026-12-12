@@ -133,6 +133,7 @@ func (b *Board) Routes(webhookSecrets [][]byte) http.Handler {
 	mux.HandleFunc("POST /t/{tenant}/runners/token", b.runnerToken)
 	mux.HandleFunc("POST /t/{tenant}/runners/{id}/revoke", b.revokeRunner)
 	mux.HandleFunc("GET /runner-ca.pem", b.runnerCA)
+	b.stage4Routes(mux)
 	b.rolloutRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
 	return headers(mux)
@@ -248,8 +249,25 @@ func render(w http.ResponseWriter, code int, t *template.Template, p page) {
 	t.ExecuteTemplate(w, "layout", p)
 }
 
+// human writes a duration in the largest whole unit: "90 days", "5 minutes".
+func human(d time.Duration) string {
+	for _, u := range []struct {
+		d    time.Duration
+		name string
+	}{{24 * time.Hour, "day"}, {time.Hour, "hour"}, {time.Minute, "minute"}} {
+		if d >= u.d && d%u.d == 0 {
+			if n := int64(d / u.d); n != 1 {
+				return fmt.Sprintf("%d %ss", n, u.name)
+			}
+			return "1 " + u.name
+		}
+	}
+	return d.String()
+}
+
 var funcs = template.FuncMap{
 	"sentence": sentence,
+	"human":    human,
 	"date": func(t *time.Time) string {
 		if t == nil {
 			return ""
@@ -308,7 +326,7 @@ label{display:block;font-weight:600;margin:.4rem 0 .25rem}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:.3rem 1rem;margin:0}dt{color:var(--muted)}dd{margin:0}
 </style>
 <header><div class="bar"><span class="brand">Rotation Autopilot{{with .Name}}<small>{{.}}</small>{{end}}</span>
-{{with .Tenant}}<a class="small" href="/t/{{.}}/">Queue</a><a class="small" href="/t/{{.}}/rollouts">Rollouts</a><a class="small" href="/t/{{.}}/runners">Runners</a>{{end}}
+{{with .Tenant}}<a class="small" href="/t/{{.}}/">Queue</a><a class="small" href="/t/{{.}}/rollouts">Rollouts</a><a class="small" href="/t/{{.}}/pki">PKI</a><a class="small" href="/t/{{.}}/evidence">Evidence</a><a class="small" href="/t/{{.}}/runners">Runners</a>{{end}}
 {{range .Others}}<a class="small" href="/t/{{.ID}}/">Switch to {{.Name}}</a>{{end}}
 {{if .Login}}<span class="who">Signed in as {{.Login}}</span>
 <form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet">Sign out</button></form>{{end}}
@@ -396,7 +414,12 @@ failed handshakes are logged there. The runner sends counts, never log lines.</p
 {{with .E}}<h2>Evidence</h2><div class="card"><dl><dt>Outcome</dt><dd>{{if .Outcome}}<span class="b {{badge .Outcome}}">{{.Outcome}}</span>{{else}}open{{end}}</dd>
 {{with .ProbeHost}}<dt>Checked host</dt><dd><code>{{.}}</code>, {{$.Content.E.Probes}} probe(s)</dd>{{end}}
 <dt>Digest</dt><dd><code class="small">{{.Digest}}</code></dd></dl>
-<p><a href="../c/{{.ChangeID}}/evidence.json">Download the record</a></p></div>{{end}}{{end}}`)
+<p><a href="../c/{{.ChangeID}}/evidence.json">Download the record</a></p></div>{{end}}
+{{with .Planner}}<h2>Planner</h2><div class="card">{{if .OK}}<p>No template covers this finding. The planner can ask a model for a one-file change
+of at most 12 lines; the change is offered only if it applies exactly and a re-scan clears the finding and adds nothing. The file's
+contents, with secrets redacted, go to the model provider.</p>
+<form method="post" action="{{$.Content.F.ID}}/plan"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button>Ask the planner</button></form>
+{{else}}<p class="muted">{{.Why}}</p>{{end}}{{with .Last}}<p class="small">Last attempt: {{.}}</p>{{end}}</div>{{end}}{{end}}`)
 
 var awsPage = pageTemplate(`{{with .Content}}<p><a href="/t/{{$.Tenant}}/">← Deadline queue</a></p><h1>AWS account</h1>
 <div class="card"><dl><dt>Role</dt><dd><code>{{.C.RoleARN}}</code></dd><dt>Regions</dt><dd>{{range $i, $r := .C.Regions}}{{if $i}}, {{end}}{{$r}}{{end}}</dd>
@@ -527,11 +550,17 @@ func (b *Board) runnerCA(w http.ResponseWriter, r *http.Request) {
 
 // form checks the CSRF token of a POST in a tenant and parses it.
 func (b *Board) form(w http.ResponseWriter, r *http.Request) (session, string, bool) {
+	return b.formN(w, r, 4096)
+}
+
+// formN is form with a larger body: a pasted ML-DSA CA certificate is
+// about 10 KB of PEM.
+func (b *Board) formN(w http.ResponseWriter, r *http.Request, limit int64) (session, string, bool) {
 	s, t, ok := b.tenant(w, r)
 	if !ok {
 		return s, t, false
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if r.ParseForm() != nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(s.CSRF)) != 1 {
 		http.Error(w, "form expired; reload the page", http.StatusForbidden)
 		return s, t, false
@@ -631,6 +660,19 @@ func (b *Board) finding(w http.ResponseWriter, r *http.Request) {
 			content["AWS"], _ = b.P.DB.AWSConnections(ctx, t)
 			pol, _ := json.MarshalIndent(ALBReadPolicy("<log bucket>", "<prefix>"), "", "  ")
 			content["ALBPolicy"] = string(pol)
+		}
+	}
+	if ps, err := b.P.DB.Planner(ctx, t); err == nil && f.Source == "repo" {
+		ok, why := Plannable(f, c)
+		pl := map[string]any{"OK": ok && ps.Enabled, "Why": why}
+		if ok && !ps.Enabled {
+			pl["Why"] = "No template covers this finding. The planner is off for this organisation; it can be turned on from the Evidence page."
+		}
+		if recs, err := b.P.DB.EvidenceWhere(ctx, t, "planner/"+f.ID+"/", ""); err == nil && len(recs) > 0 {
+			pl["Last"] = plannerSummary(recs[len(recs)-1])
+		}
+		if ok || pl["Last"] != nil {
+			content["Planner"] = pl
 		}
 	}
 	pg := b.page(s, t, f.Rule)

@@ -47,6 +47,10 @@ func (c *Client) url(bucket, key string) (string, error) {
 }
 
 func (c *Client) do(ctx context.Context, method, bucket, key string, body []byte, contentType string) ([]byte, error) {
+	return c.doHeaders(ctx, method, bucket, key, body, contentType, nil)
+}
+
+func (c *Client) doHeaders(ctx context.Context, method, bucket, key string, body []byte, contentType string, extra map[string]string) ([]byte, error) {
 	u, err := c.url(bucket, key)
 	if err != nil {
 		return nil, err
@@ -61,6 +65,9 @@ func (c *Client) do(ctx context.Context, method, bucket, key string, body []byte
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	for k, v := range extra {
+		req.Header.Set(k, v)
 	}
 	sum := sha256.Sum256(body)
 	req.Header.Set("X-Amz-Content-Sha256", hex.EncodeToString(sum[:])) // S3 requires the payload hash, and it is signed
@@ -99,5 +106,13 @@ func (c *Client) Get(ctx context.Context, bucket, key string) ([]byte, error) {
 // Put stores an object.
 func (c *Client) Put(ctx context.Context, bucket, key string, body []byte, contentType string) error {
 	_, err := c.do(ctx, "PUT", bucket, key, body, contentType)
+	return err
+}
+
+// PutWithHeaders stores an object with extra headers, signed with the
+// request: Content-MD5 for a bucket with Object Lock, which refuses a PUT
+// without an integrity header.
+func (c *Client) PutWithHeaders(ctx context.Context, bucket, key string, body []byte, contentType string, headers map[string]string) error {
+	_, err := c.doHeaders(ctx, "PUT", bucket, key, body, contentType, headers)
 	return err
 }

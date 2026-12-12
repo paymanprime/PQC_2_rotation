@@ -77,6 +77,22 @@ func (f *Fargate) Scan(ctx context.Context, archive []byte, in scanjob.Input) (s
 		return res, fmt.Errorf("archive upload: %d", resp.StatusCode)
 	}
 	env := scantask.EnvFor(f.url("GET", prefix+"archive.tar.gz", 15*time.Minute), f.url("PUT", prefix+"result.json", 15*time.Minute), in)
+	if len(in.Overrides) > 0 {
+		// Files that replace the archive's (the planner's re-scan) are too
+		// large for container overrides: they go beside the archive.
+		ob, _ := json.Marshal(in.Overrides)
+		req, _ := http.NewRequestWithContext(ctx, "PUT", f.url("PUT", prefix+"overrides.json", 5*time.Minute), bytes.NewReader(ob))
+		req.ContentLength = int64(len(ob))
+		resp, err := f.HTTP.Do(req)
+		if err != nil {
+			return res, err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return res, fmt.Errorf("overrides upload: %d", resp.StatusCode)
+		}
+		env.OverridesURL = f.url("GET", prefix+"overrides.json", 15*time.Minute)
+	}
 	var run struct {
 		Tasks    []ecsTask `json:"tasks"`
 		Failures []struct {

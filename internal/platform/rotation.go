@@ -213,6 +213,28 @@ func (p *Platform) StartTokenKeyRotation(ctx context.Context, tenant, repo strin
 		return "", errors.New("name the key set file and the old kid, and give C, W and L (and S, which may be zero)")
 	}
 	pl := rotationPlan{Repo: repo, Token: &spec}
+	if spec.New.Kty == "AKP" {
+		// S4.8: an ML-DSA key is offered with what its tokens fit, and
+		// with the risk of a verifier that throws on a key type it does
+		// not know: the canary verifier first.
+		n := tokenkey.TokenBytes(spec.New.Alg)
+		var fits, not []string
+		for _, c := range tokenkey.Carriers {
+			if c.Fits(n) {
+				fits = append(fits, c.Name)
+			} else {
+				not = append(not, c.Name)
+			}
+		}
+		pl.Note = fmt.Sprintf("%s tokens are about %d bytes", spec.New.Alg, n)
+		if len(fits) > 0 {
+			pl.Note += "; they fit: " + strings.Join(fits, ", ")
+		}
+		if len(not) > 0 {
+			pl.Note += "; too large for: " + strings.Join(not, ", ")
+		}
+		pl.Note += ". Some JOSE libraries reject a whole key set with a key type they do not know (AKP): publish to one verifier first and check that it still verifies the old key's tokens"
+	}
 	b, _ := json.Marshal(pl)
 	id, err := p.DB.NewRotation(ctx, tenant, "token-key", rp.ID, repo+" "+spec.File+": "+spec.OldKid+" → "+spec.New.Kid, b, by)
 	if err != nil {
